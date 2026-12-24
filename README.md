@@ -8,7 +8,7 @@
 
 A macOS menu bar app that splits an external monitor into 2 to 4 independent screens. Each one gets its own menu bar, its own full-screen space and its own Mission Control, and your windows stay where you left them when you split or join.
 
-**[Website](https://ybz-splits.vercel.app)**
+**[Website](https://splits.benzriouil.com)**
 
 <p>
   <img alt="Swift 6" src="https://img.shields.io/badge/Swift-6-111111?style=flat-square" />
@@ -140,7 +140,7 @@ Splits lives in the menu bar. Tell it which monitors to split and how, and it do
       <picture>
         <source media="(prefers-color-scheme: dark)" srcset="docs/media/about-dark.png" />
         <source media="(prefers-color-scheme: light)" srcset="docs/media/about-light.png" />
-        <img src="docs/media/about-dark.png" alt="The About pane showing the version and a link to ybz.vercel.app" width="100%" />
+        <img src="docs/media/about-dark.png" alt="The About pane showing the version and a link to yassine.benzriouil.com" width="100%" />
       </picture>
       <br /><b>About.</b> Version and author.
     </td>
@@ -232,7 +232,7 @@ Then rebuild with `./build.sh --install` and grant the permissions one last time
 
 <br />
 
-The **[website](https://ybz-splits.vercel.app)** has the steps too.
+The **[website](https://splits.benzriouil.com)** has the steps too.
 
 ## Usage
 
@@ -362,8 +362,8 @@ Splits keeps its settings in `UserDefaults` (domain `com.ybz.splits`): which mon
 
 ## Author
 
-Made by **Yassine Ben Zriouil**: [ybz.vercel.app](https://ybz.vercel.app) · [GitHub @YassineBenZriouil](https://github.com/YassineBenZriouil)
+Made by **Yassine Ben Zriouil**: [yassine.benzriouil.com](https://yassine.benzriouil.com) · [GitHub @YassineBenZriouil](https://github.com/YassineBenZriouil)
 
 ---
 
-<div align="center"><sub>Made with care by <a href="https://ybz.vercel.app">YBZ</a>.</sub></div>
+<div align="center"><sub>Made with care by <a href="https://yassine.benzriouil.com">YBZ</a>.</sub></div>

@@ -539,8 +539,8 @@ private struct AboutPane: View {
                 Text(version).font(YBZType.value).monospacedDigit().foregroundStyle(c.textPrimary)
             }
             SettingsRow(label: Voice.madeBy, last: true) {
-                Button { NSWorkspace.shared.open(URL(string: "https://ybz.vercel.app")!) } label: {
-                    Text(verbatim: "ybz.vercel.app").font(YBZType.value).underline().foregroundStyle(c.textPrimary)
+                Button { NSWorkspace.shared.open(URL(string: "https://yassine.benzriouil.com")!) } label: {
+                    Text(verbatim: "yassine.benzriouil.com").font(YBZType.value).underline().foregroundStyle(c.textPrimary)
                 }
                 .buttonStyle(.plain)
                 .onHover { h in if h { NSCursor.pointingHand.push() } else { NSCursor.pop() } }

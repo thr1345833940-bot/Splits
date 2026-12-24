@@ -150,7 +150,7 @@ Frames are shown straight from each part's capture queue (`.userInteractive`) in
 - Follow the system theme: colours come from the SwiftUI colour scheme (`YBZPalette`), in both light and dark.
 - **All copy goes through `Voice`**, with English and Portuguese via `L(en, pt)`, which picks Portuguese when the Mac's first preferred language is Portuguese. Keep the voice short and dry, with clarity first.
 - Motion stays small: the menu bar icon only animates while busy and is static under Reduce Motion.
-- The About pane credits **Yassine Ben Zriouil** with a link to `https://ybz.vercel.app` only. **Never put a GitHub or repo link in the app UI.**
+- The About pane credits **Yassine Ben Zriouil** with a link to `https://yassine.benzriouil.com` only. **Never put a GitHub or repo link in the app UI.**
 
 ## Testing
 
