@@ -20,8 +20,46 @@ enum WallpaperManager {
         return cleaned.isEmpty ? "display" : String(cleaned)
     }
 
+    /// Returns a clean user-facing filename (stripping the internal `<16-hex>-` cache prefix if present).
+    static func displayName(for path: String) -> String {
+        let raw = URL(fileURLWithPath: path).lastPathComponent
+        if let prefixEnd = hexPrefixEnd(in: raw) {
+            return String(raw[prefixEnd...])
+        }
+        return raw
+    }
+
+    private static func hexPrefixEnd(in fileName: String) -> String.Index? {
+        guard fileName.count > 17 else { return nil }
+        let dashIdx = fileName.index(fileName.startIndex, offsetBy: 16)
+        guard fileName[dashIdx] == "-", fileName[..<dashIdx].allSatisfy(\.isHexDigit) else { return nil }
+        return fileName.index(after: dashIdx)
+    }
+
+    /// Reuses the 16-hex content hash embedded in persisted filenames; falls back to hashing file data.
+    private static func contentHash(for url: URL) -> String {
+        let name = url.lastPathComponent
+        if hexPrefixEnd(in: name) != nil {
+            return String(name.prefix(16))
+        }
+        if let data = try? Data(contentsOf: url) {
+            return fnv64(data)
+        }
+        return fnv64(Data(url.path.utf8))
+    }
+
+    /// Off-main async wrapper that copies newly picked images into Application Support and removes
+    /// unreferenced files from `originals/` (and stale tiles when switched back to `.system`).
+    static func persistAndPruneAsync(_ config: WallpaperConfig, displayKey: String, baseDir: URL? = nil) async -> WallpaperConfig {
+        await withCheckedContinuation { cont in
+            workQueue.async {
+                cont.resume(returning: persistSelections(config, displayKey: displayKey, baseDir: baseDir))
+            }
+        }
+    }
+
     /// Copies user-selected images into Application Support so wallpapers keep working even if the
-    /// original files are moved or deleted. Already-persisted paths are returned unchanged.
+    /// original files are moved or deleted, and prunes unused cached originals for this display.
     static func persistSelections(_ config: WallpaperConfig, displayKey: String, baseDir: URL? = nil) -> WallpaperConfig {
         var copy = config
         let root = (baseDir ?? baseDirectory).appendingPathComponent(sanitizeKey(displayKey), isDirectory: true)
@@ -32,19 +70,12 @@ enum WallpaperManager {
             guard let path else { return nil }
             return persistFile(at: path, under: root) ?? path
         }
-        return copy
-    }
-
-    /// Returns a clean user-facing filename (stripping the internal `<16-hex>-` cache prefix if present).
-    static func displayName(for path: String) -> String {
-        let raw = URL(fileURLWithPath: path).lastPathComponent
-        if raw.count > 17 {
-            let idx = raw.index(raw.startIndex, offsetBy: 16)
-            if raw[idx] == "-", raw[..<idx].allSatisfy({ $0.isHexDigit }) {
-                return String(raw[raw.index(after: idx)...])
-            }
+        pruneUnusedOriginals(keeping: copy, under: root)
+        if copy.mode == .system {
+            pruneDirectory(root.appendingPathComponent("tiles", isDirectory: true))
+            pruneDirectory(root.appendingPathComponent("individual", isDirectory: true))
         }
-        return raw
+        return copy
     }
 
     private static func persistFile(at path: String, under displayDir: URL) -> String? {
@@ -66,27 +97,59 @@ enum WallpaperManager {
         return dest.path
     }
 
-    /// Renders a single source image to fill `monitorPixelSize` (respecting EXIF orientation and
-    /// aspect-fill cropping), then slices it into per-part PNG tiles with content-hashed filenames
-    /// so macOS `NSWorkspace.setDesktopImageURL` always reloads updated crops.
-    static func generateSpanTiles(sourceURL: URL, displayKey: String, monitorPixelSize: CGSize,
-                                  hiDPI: Bool, parts: [(index: Int, fraction: CGRect)],
-                                  baseDir: URL? = nil) -> [Int: URL] {
-        guard !parts.isEmpty, monitorPixelSize.width > 0, monitorPixelSize.height > 0 else { return [:] }
-        guard let oriented = decodeOrientedImage(at: sourceURL) else { return [:] }
+    private static func pruneUnusedOriginals(keeping config: WallpaperConfig, under displayDir: URL) {
+        let originalsDir = displayDir.appendingPathComponent("originals", isDirectory: true)
+        let fm = FileManager.default
+        guard let files = try? fm.contentsOfDirectory(at: originalsDir, includingPropertiesForKeys: nil) else { return }
+        var referenced = Set<String>()
+        if let p = config.spanPath { referenced.insert(URL(fileURLWithPath: p).standardizedFileURL.path) }
+        for p in config.partPaths.compactMap({ $0 }) {
+            referenced.insert(URL(fileURLWithPath: p).standardizedFileURL.path)
+        }
+        for file in files where !referenced.contains(file.standardizedFileURL.path) {
+            try? fm.removeItem(at: file)
+        }
+    }
 
-        // Target full-monitor canvas in pixels (2x when HiDPI, capped at 7680 px on the long edge).
-        let scale: CGFloat = hiDPI ? 2 : 1
-        var targetW = monitorPixelSize.width * scale
-        var targetH = monitorPixelSize.height * scale
+    private static func pruneDirectory(_ dir: URL) {
+        let fm = FileManager.default
+        guard let files = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { return }
+        for file in files { try? fm.removeItem(at: file) }
+    }
+
+    /// Computes the full-monitor span canvas size in pixels: matches the larger of the physical
+    /// pixel dimensions and the virtual HiDPI backing store (`pointSize * 2` when HiDPI is on),
+    /// capped at 7680 px on the long edge. Prevents double-multiplying already-2x Retina displays.
+    static func spanCanvasSize(pointSize: CGSize, pixelSize: CGSize, hiDPI: Bool) -> CGSize {
+        let hiScale: CGFloat = hiDPI ? 2 : 1
+        let baseW = pointSize.width > 0 ? pointSize.width * hiScale : pixelSize.width
+        let baseH = pointSize.height > 0 ? pointSize.height * hiScale : pixelSize.height
+        var targetW = max(pixelSize.width, baseW)
+        var targetH = max(pixelSize.height, baseH)
         let maxEdge: CGFloat = 7680
         if max(targetW, targetH) > maxEdge {
             let down = maxEdge / max(targetW, targetH)
             targetW = (targetW * down).rounded()
             targetH = (targetH * down).rounded()
         }
-        let canvasW = max(2, Int(targetW.rounded()))
-        let canvasH = max(2, Int(targetH.rounded()))
+        return CGSize(width: max(2, targetW.rounded()), height: max(2, targetH.rounded()))
+    }
+
+    /// Renders a single source image to fill the monitor canvas (respecting EXIF orientation and
+    /// aspect-fill cropping), then slices it into per-part PNG tiles with content-hashed filenames
+    /// so macOS `NSWorkspace.setDesktopImageURL` always reloads updated crops.
+    static func generateSpanTiles(sourceURL: URL, displayKey: String,
+                                  monitorPointSize: CGSize, monitorPixelSize: CGSize,
+                                  hiDPI: Bool, parts: [(index: Int, fraction: CGRect)],
+                                  baseDir: URL? = nil) -> [Int: URL] {
+        guard !parts.isEmpty,
+              max(monitorPointSize.width, monitorPixelSize.width) > 0,
+              max(monitorPointSize.height, monitorPixelSize.height) > 0 else { return [:] }
+        guard let oriented = decodeOrientedImage(at: sourceURL) else { return [:] }
+
+        let canvas = spanCanvasSize(pointSize: monitorPointSize, pixelSize: monitorPixelSize, hiDPI: hiDPI)
+        let canvasW = Int(canvas.width)
+        let canvasH = Int(canvas.height)
 
         guard let fullImage = renderAspectFill(oriented, width: canvasW, height: canvasH) else { return [:] }
 
@@ -96,7 +159,7 @@ enum WallpaperManager {
         let fm = FileManager.default
         try? fm.createDirectory(at: tilesDir, withIntermediateDirectories: true)
 
-        let sourceHash = (try? Data(contentsOf: sourceURL)).map(fnv64) ?? fnv64(Data(sourceURL.path.utf8))
+        let sourceHash = contentHash(for: sourceURL)
         let fracDesc = parts.map { "\($0.index):\(Int(($0.fraction.minX * 10000).rounded())),\(Int(($0.fraction.minY * 10000).rounded())),\(Int(($0.fraction.width * 10000).rounded())),\(Int(($0.fraction.height * 10000).rounded()))" }.joined(separator: ";")
         let batchHash = fnv64(Data("\(sourceHash)-\(canvasW)x\(canvasH)-\(fracDesc)".utf8))
 
@@ -142,13 +205,14 @@ enum WallpaperManager {
         for (i, path) in partPaths.enumerated() {
             guard let path, !path.isEmpty else { continue }
             let src = URL(fileURLWithPath: path)
-            guard let data = try? Data(contentsOf: src), !data.isEmpty else { continue }
+            guard fm.fileExists(atPath: src.path) else { continue }
             let ext = src.pathExtension.isEmpty ? "img" : src.pathExtension.lowercased()
-            let hash = fnv64(data)
+            let hash = contentHash(for: src)
             let fileName = "\(hash)-part-\(i).\(ext)"
             let dest = dir.appendingPathComponent(fileName)
             keepNames.insert(fileName)
             if !fm.fileExists(atPath: dest.path) {
+                guard let data = try? Data(contentsOf: src), !data.isEmpty else { continue }
                 try? data.write(to: dest, options: .atomic)
             }
             out[i] = dest
@@ -165,10 +229,21 @@ enum WallpaperManager {
     /// Applies the monitor's configured wallpaper onto its active virtual screens (off-main image
     /// preparation, then MainActor `NSWorkspace.setDesktopImageURL`).
     @MainActor
-    static func apply(layout: MonitorLayout, displayKey: String, monitorPixelSize: CGSize,
+    static func apply(layout: MonitorLayout, displayKey: String,
+                      monitorPointSize: CGSize, monitorPixelSize: CGSize,
                       parts: [(virtualID: CGDirectDisplayID, fraction: CGRect)]) async {
         let cfg = layout.wallpaper
         guard cfg.mode != .system, !parts.isEmpty else { return }
+        let hasConfiguredSource: Bool = switch cfg.mode {
+        case .system: false
+        case .span: cfg.spanPath != nil
+        case .individual: cfg.partPaths.contains { $0 != nil }
+        }
+        guard hasConfiguredSource else {
+            SplitsLog.debug(.layout, "Wallpaper skipped for \(displayKey): no image configured for \(cfg.mode.rawValue) mode")
+            return
+        }
+
         let t0 = Date()
         let indexedParts = parts.enumerated().map { (index: $0.offset, fraction: $0.element.fraction) }
 
@@ -182,6 +257,7 @@ enum WallpaperManager {
                     if let path = cfg.spanPath {
                         urls = generateSpanTiles(sourceURL: URL(fileURLWithPath: path),
                                                  displayKey: displayKey,
+                                                 monitorPointSize: monitorPointSize,
                                                  monitorPixelSize: monitorPixelSize,
                                                  hiDPI: layout.hiDPI,
                                                  parts: indexedParts)
@@ -196,7 +272,8 @@ enum WallpaperManager {
         }
 
         guard !tileURLs.isEmpty else {
-            SplitsLog.debug(.layout, "Wallpaper skipped for \(displayKey): no image configured for \(cfg.mode.rawValue) mode")
+            SplitsLog.warning(.layout, "Wallpaper preparation failed for \(displayKey)",
+                              "mode \(cfg.mode.rawValue): source image could not be decoded or rendered")
             return
         }
 
@@ -240,6 +317,12 @@ enum WallpaperManager {
 
     // MARK: Image decoding & rendering (thread-safe CoreGraphics / ImageIO)
 
+    /// Returns an RGB color space valid for RGBA bitmap contexts (gray/CMYK/indexed fall back to sRGB).
+    private static func rgbColorSpace(from image: CGImage) -> CGColorSpace {
+        if let cs = image.colorSpace, cs.model == .rgb { return cs }
+        return CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+    }
+
     /// Decodes an image file and normalizes its EXIF orientation into upright pixels.
     static func decodeOrientedImage(at url: URL) -> CGImage? {
         guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
@@ -254,7 +337,7 @@ enum WallpaperManager {
             || orientation == .right || orientation == .rightMirrored
         let outW = Int(swapped ? h : w)
         let outH = Int(swapped ? w : h)
-        let cs = raw.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let cs = rgbColorSpace(from: raw)
         guard let ctx = CGContext(data: nil, width: outW, height: outH, bitsPerComponent: 8, bytesPerRow: 0,
                                   space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return raw }
 
@@ -293,7 +376,7 @@ enum WallpaperManager {
         let drawX = (tw - drawW) / 2
         let drawY = (th - drawH) / 2
 
-        let cs = image.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let cs = rgbColorSpace(from: image)
         guard let ctx = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
                                   space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
         ctx.interpolationQuality = .high

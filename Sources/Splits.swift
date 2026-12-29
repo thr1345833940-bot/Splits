@@ -855,15 +855,14 @@ final class Splitter: ObservableObject {
 
     /// Atomically saves a monitor's layout and auto-split selection. Structural changes (geometry,
     /// HiDPI, refresh rate) trigger a single split/join/re-split; divider and wallpaper changes
-    /// apply live without recreating virtual displays.
+    /// apply live without recreating virtual displays. Wallpaper file persistence runs off-main.
     func applyConfiguration(layout: MonitorLayout, selected on: Bool, for key: String) {
         let size = externals.first { $0.key == key }?.size
-        var candidate = size.map { layout.normalized(on: $0) } ?? layout.normalized()
-        candidate.wallpaper = WallpaperManager.persistSelections(candidate.wallpaper, displayKey: key)
-        let newLayout = size.map { candidate.normalized(on: $0) } ?? candidate.normalized()
+        let newLayout = size.map { layout.normalized(on: $0) } ?? layout.normalized()
         let oldLayout = self.layout(for: key)
         let layoutChanged = newLayout != oldLayout
         let needsResplit = newLayout.requiresResplit(comparedTo: oldLayout)
+        let wallpaperChanged = newLayout.wallpaper != oldLayout.wallpaper
 
         LayoutStore.save(newLayout, for: key)
         layoutVersion += 1
@@ -878,35 +877,58 @@ final class Splitter: ObservableObject {
             UserDefaults.standard.set(Array(selectedKeys), forKey: Self.selectedDefaultsKey)
         }
 
-        guard active, let display = externals.first(where: { $0.key == key }) else { return }
-        let id = display.id
-        let activeParts = halves.filter { $0.physicalID == id }.sorted { $0.partIndex < $1.partIndex }
+        let display = externals.first { $0.key == key }
+        let activeParts = display.map { d in halves.filter { $0.physicalID == d.id }.sorted { $0.partIndex < $1.partIndex } } ?? []
         let isSplit = !activeParts.isEmpty
-        if on && !isSplit {
-            SplitsLog.info(.split, "Applying configuration: splitting #\(id)")
-            run { gen in try await self.add([id], gen: gen) }
-        } else if !on && isSplit {
-            SplitsLog.info(.join, "Applying configuration: joining #\(id)")
-            run(.join) { gen in try await self.remove(id, gen: gen) }
-        } else if on && isSplit && needsResplit {
-            SplitsLog.info(.layout, "Applying configuration: re-splitting #\(id) with the new layout")
-            run(.layout) { gen in try await self.replace(id, gen: gen) }
-        } else if on && isSplit {
-            if newLayout.divider != oldLayout.divider {
-                activeParts.forEach { $0.updateDivider(newLayout.divider) }
-                SplitsLog.info(.layout, "Updated divider on #\(id) live",
-                               newLayout.divider.enabled
-                                   ? "\(Int(newLayout.divider.width)) pt, \(Int((newLayout.divider.opacity * 100).rounded()))%, \(newLayout.divider.light ? "light" : "dark")"
-                                   : "off")
+        var willApplyLiveWallpaper = false
+
+        if active, let display {
+            let id = display.id
+            if on && !isSplit {
+                SplitsLog.info(.split, "Applying configuration: splitting #\(id)")
+                run { gen in try await self.add([id], gen: gen) }
+            } else if !on && isSplit {
+                SplitsLog.info(.join, "Applying configuration: joining #\(id)")
+                run(.join) { gen in try await self.remove(id, gen: gen) }
+            } else if on && isSplit && needsResplit {
+                SplitsLog.info(.layout, "Applying configuration: re-splitting #\(id) with the new layout")
+                run(.layout) { gen in try await self.replace(id, gen: gen) }
+            } else if on && isSplit {
+                if newLayout.divider != oldLayout.divider {
+                    activeParts.forEach { $0.updateDivider(newLayout.divider) }
+                    SplitsLog.info(.layout, "Updated divider on #\(id) live",
+                                   newLayout.divider.enabled
+                                       ? "\(Int(newLayout.divider.width)) pt, \(Int((newLayout.divider.opacity * 100).rounded()))%, \(newLayout.divider.light ? "light" : "dark")"
+                                       : "off")
+                }
+                if wallpaperChanged && newLayout.wallpaper.mode != .system {
+                    willApplyLiveWallpaper = true
+                }
             }
-            if newLayout.wallpaper != oldLayout.wallpaper && newLayout.wallpaper.mode != .system {
-                let gen = operationGen
-                let partsInfo = activeParts.map { (virtualID: $0.virtualID, fraction: $0.fraction) }
-                let pxSize = display.pixelSize
-                Task { @MainActor in
-                    guard gen == self.operationGen else { return }
-                    await WallpaperManager.apply(layout: newLayout, displayKey: key,
-                                                 monitorPixelSize: pxSize, parts: partsInfo)
+        }
+
+        // Persist newly picked wallpaper images and prune unused cache files off the main thread.
+        if wallpaperChanged {
+            let gen = operationGen
+            let targetWallpaper = newLayout.wallpaper
+            let applyNow = willApplyLiveWallpaper
+            let partsInfo = activeParts.map { (virtualID: $0.virtualID, fraction: $0.fraction) }
+            let ptSize = display?.size ?? .zero
+            let pxSize = display?.pixelSize ?? .zero
+            Task { @MainActor in
+                let persisted = await WallpaperManager.persistAndPruneAsync(targetWallpaper, displayKey: key)
+                // Only update stored paths if no newer layout edit superseded this wallpaper config.
+                var current = self.layout(for: key)
+                if current.wallpaper == targetWallpaper && persisted != current.wallpaper {
+                    current.wallpaper = persisted
+                    let normalized = self.externals.first { $0.key == key }.map { current.normalized(on: $0.size) } ?? current.normalized()
+                    LayoutStore.save(normalized, for: key)
+                    self.layoutVersion += 1
+                    current = normalized
+                }
+                if applyNow, gen == self.operationGen, self.active, current.wallpaper.mode != .system {
+                    await WallpaperManager.apply(layout: current, displayKey: key,
+                                                 monitorPointSize: ptSize, monitorPixelSize: pxSize, parts: partsInfo)
                 }
             }
         }
@@ -1113,6 +1135,7 @@ final class Splitter: ObservableObject {
                 let shouldSaveSession = self.sessionTick % 5 == 0
                 if !self.sweepInFlight {
                     self.sweepInFlight = true
+                    let gen = self.operationGen
                     let rawPairs = self.halves.map { ($0.physical, $0.virtualBounds) }
                     let pairs = WindowMover.makePairs(rawPairs)
                     let appPIDs = WindowMover.candidatePIDs()
@@ -1121,7 +1144,8 @@ final class Splitter: ObservableObject {
                         let r = await WindowMover.sweepAsync(pairs, appPIDs: appPIDs)
                         await MainActor.run {
                             self.sweepInFlight = false
-                            if r.moved > 0 || self.active { WindowMover.moveOwn(rawPairs) }
+                            guard self.active, !self.busy, gen == self.operationGen else { return }
+                            WindowMover.moveOwn(rawPairs)
                             self.sweepStats.runs += 1
                             if r.apps > 0 { self.sweepStats.busy += 1 }
                             self.sweepStats.moved += r.moved
@@ -1146,6 +1170,7 @@ final class Splitter: ObservableObject {
 
     /// Runs one change at a time, showing progress and undoing everything on failure.
     private func run(_ category: LogCategory = .split, _ work: @escaping @MainActor (UInt64) async throws -> Void) {
+        operationGen &+= 1
         let gen = operationGen
         busy = true
         status = Voice.adjusting
@@ -1251,6 +1276,7 @@ final class Splitter: ObservableObject {
             let key = Self.displayKey(id)
             let mode = CGDisplayCopyDisplayMode(id)
             let b = CGDisplayBounds(id)
+            let ptSize = b.size
             let pxSize = CGSize(width: mode?.pixelWidth ?? Int(b.width), height: mode?.pixelHeight ?? Int(b.height))
             let partsInfo = added.filter { $0.physicalID == id }
                 .sorted { $0.partIndex < $1.partIndex }
@@ -1258,7 +1284,7 @@ final class Splitter: ObservableObject {
             Task { @MainActor in
                 guard gen == self.operationGen else { return }
                 await WallpaperManager.apply(layout: layout, displayKey: key,
-                                             monitorPixelSize: pxSize, parts: partsInfo)
+                                             monitorPointSize: ptSize, monitorPixelSize: pxSize, parts: partsInfo)
             }
         }
         // Windows: physical regions -> parts, same place and size. The sweeper retries stubborn ones.
@@ -1719,9 +1745,23 @@ final class MouseRouter: @unchecked Sendable {
                 return
             }
 
-            warp(target(for: logical))
-            box.ok = true
-            startSem.signal()
+            // Signal `start()` only from inside the running CFRunLoop so `stop()` can never
+            // lose a `CFRunLoopStop(rl)` wakeup before `CFRunLoopRun()` starts.
+            CFRunLoopPerformBlock(rl, CFRunLoopMode.commonModes.rawValue) { [self] in
+                stateLock.lock()
+                let cancelled = stopped
+                stateLock.unlock()
+                if cancelled {
+                    box.ok = false
+                    startSem.signal()
+                    CFRunLoopStop(rl)
+                    return
+                }
+                warp(target(for: logical))
+                box.ok = true
+                startSem.signal()
+            }
+            CFRunLoopWakeUp(rl)
 
             CFRunLoopRun()
 
@@ -1737,7 +1777,20 @@ final class MouseRouter: @unchecked Sendable {
         thread.name = "splits.mouse.router"
         thread.qualityOfService = .userInteractive
         thread.start()
-        _ = startSem.wait(timeout: .now() + .seconds(2))
+        if startSem.wait(timeout: .now() + .seconds(2)) == .timedOut {
+            SplitsLog.error(.mouse, "Pointer router failed to start within 2 s: aborting tap")
+            stateLock.lock()
+            stopped = true
+            let leakedTap = tap
+            let leakedRL = tapRunLoop
+            stateLock.unlock()
+            if let leakedTap {
+                CGEvent.tapEnable(tap: leakedTap, enable: false)
+                CFMachPortInvalidate(leakedTap)
+            }
+            if let leakedRL { CFRunLoopStop(leakedRL) }
+            return false
+        }
         return box.ok
     }
 
@@ -2592,9 +2645,11 @@ enum Onboarding {
 struct OnboardingView: View {
     @State private var accessibility = Permissions.accessibility
     @State private var screenRecording = Permissions.screenRecording
+    @State private var languageTick = 0
     private let timer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
     var body: some View {
+        let _ = languageTick   // refreshes copy immediately if language changes while open
         VStack(alignment: .leading, spacing: 16) {
             Text(Voice.onboardingTitle).font(.title2.bold())
             row(Voice.accessibility,
@@ -2623,6 +2678,9 @@ struct OnboardingView: View {
         .onReceive(timer) { _ in
             accessibility = Permissions.accessibility
             screenRecording = Permissions.screenRecording
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .splitsLanguageDidChange)) { _ in
+            languageTick &+= 1
         }
     }
 

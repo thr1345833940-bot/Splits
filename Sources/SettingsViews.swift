@@ -378,7 +378,7 @@ private struct MonitorDetail<B: SplitsBackend>: View {
                                                  set: { w in editLayout { $0.divider.width = w } }),
                                   range: DividerConfig.minWidth...DividerConfig.maxWidth,
                                   step: 1,
-                                  readout: "\(Int(shown.divider.width.rounded())) px")
+                                  readout: "\(Int(shown.divider.width.rounded())) pt")
                     }
                     SettingsRow(label: Voice.dividerOpacity) {
                         YBZSlider(value: Binding(get: { shown.divider.opacity },

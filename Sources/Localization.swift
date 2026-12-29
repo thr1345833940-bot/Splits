@@ -74,6 +74,9 @@ enum Localization {
             resolved = res
             lock.unlock()
             UserDefaults.standard.set(newPref.rawValue, forKey: Localization.defaultsKey)
+            DispatchQueue.main.async {
+                NotificationCenter.default.post(name: .splitsLanguageDidChange, object: newPref.rawValue)
+            }
         }
     }
 
@@ -83,6 +86,10 @@ enum Localization {
     }
 
     static var active: AppLanguage { state.getResolved() }
+}
+
+extension Notification.Name {
+    static let splitsLanguageDidChange = Notification.Name("splitsLanguageDidChange")
 }
 
 /// Multi-language lookup used by `Voice`. Keeps English, Portuguese, Simplified Chinese,
