@@ -285,3 +285,76 @@ struct YBZErrorNote: View {
         .overlay(RoundedRectangle(cornerRadius: YBZRadius.control).strokeBorder(c.errorBorder, lineWidth: 1))
     }
 }
+
+/// Monochrome slider matching the YBZ Design System, with a monospaced readout on the right.
+struct YBZSlider: View {
+    @Environment(\.ybz) private var c
+    @Environment(\.isEnabled) private var enabled
+    @Binding var value: Double
+    let range: ClosedRange<Double>
+    let step: Double
+    let readout: String
+    @State private var hover = false
+    @State private var dragging = false
+
+    private var fraction: CGFloat {
+        let span = range.upperBound - range.lowerBound
+        guard span > 0 else { return 0 }
+        return CGFloat(min(max((value - range.lowerBound) / span, 0), 1))
+    }
+
+    var body: some View {
+        HStack(spacing: YBZSpace.s3) {
+            GeometryReader { geo in
+                let thumb: CGFloat = 14
+                let trackW = max(geo.size.width - thumb, 1)
+                let x = thumb / 2 + fraction * trackW
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(c.borderInput)
+                        .frame(height: 3)
+                    Capsule()
+                        .fill(c.textPrimary)
+                        .frame(width: max(x, 2), height: 3)
+                    Circle()
+                        .fill(c.actionBg)
+                        .overlay(Circle().strokeBorder(c.borderDefault, lineWidth: 1))
+                        .frame(width: thumb, height: thumb)
+                        .scaleEffect(dragging ? 1.15 : (hover ? 1.06 : 1))
+                        .position(x: x, y: geo.size.height / 2)
+                }
+                .contentShape(Rectangle())
+                .onHover { hover = $0 }
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { v in
+                            dragging = true
+                            update(at: v.location.x, thumb: thumb, trackW: trackW)
+                        }
+                        .onEnded { v in
+                            dragging = false
+                            update(at: v.location.x, thumb: thumb, trackW: trackW)
+                        }
+                )
+            }
+            .frame(width: 170, height: 24)
+
+            Text(readout)
+                .font(YBZType.caption)
+                .monospacedDigit()
+                .foregroundStyle(c.textPrimary)
+                .frame(minWidth: 44, alignment: .trailing)
+        }
+        .opacity(enabled ? 1 : 0.4)
+    }
+
+    private func update(at locX: CGFloat, thumb: CGFloat, trackW: CGFloat) {
+        let f = Double(min(max((locX - thumb / 2) / trackW, 0), 1))
+        let raw = range.lowerBound + f * (range.upperBound - range.lowerBound)
+        let snapped = step > 0 ? (raw / step).rounded() * step : raw
+        let clamped = min(max(snapped, range.lowerBound), range.upperBound)
+        if abs(clamped - value) > 1e-9 {
+            value = clamped
+        }
+    }
+}

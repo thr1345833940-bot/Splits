@@ -154,9 +154,10 @@ enum SplitsLog {
     private static func sysctl(_ name: String) -> String? {
         var size = 0
         guard sysctlbyname(name, nil, &size, nil, 0) == 0, size > 0 else { return nil }
-        var buf = [CChar](repeating: 0, count: size)
+        var buf = [UInt8](repeating: 0, count: size)
         guard sysctlbyname(name, &buf, &size, nil, 0) == 0 else { return nil }
-        return String(cString: buf)
+        let len = buf.firstIndex(of: 0) ?? buf.count
+        return String(decoding: buf.prefix(len), as: UTF8.self)
     }
 
     // MARK: Time stamps
@@ -339,10 +340,14 @@ final class LogStore: ObservableObject {
 }
 
 extension MonitorLayout {
-    /// "3 parts · auto · 33% 33% 34% · sharp text off · monitor Hz", for the log.
+    /// "3 parts · auto · 33% 33% 34% · sharp text off · monitor Hz · divider off · wallpaper system", for the log.
     var logSummary: String {
         let pct = sizes.map { "\(Int(($0 * 100).rounded()))%" }.joined(separator: " ")
         let hz = refreshRate.map { "\(Int($0.rounded())) Hz" } ?? "monitor Hz"
-        return "\(parts) parts · \(direction.rawValue) · \(pct) · sharp text \(hiDPI ? "on" : "off") · \(hz)"
+        let div = divider.enabled
+            ? "divider \(Int(divider.width))pt \(Int((divider.opacity * 100).rounded()))% \(divider.light ? "light" : "dark")"
+            : "divider off"
+        let wp = "wallpaper \(wallpaper.mode.rawValue)"
+        return "\(parts) parts · \(direction.rawValue) · \(pct) · sharp text \(hiDPI ? "on" : "off") · \(hz) · \(div) · \(wp)"
     }
 }

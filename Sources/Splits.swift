@@ -8,10 +8,6 @@ import Combine
 // physical part, and routes the mouse so movement follows what you see.
 // Emergency: ⌃⌥⌘J undoes everything.
 
-/// UI language follows the Mac: Portuguese if it is the preferred language, English otherwise.
-private let isPortuguese = Locale.preferredLanguages.first?.hasPrefix("pt") ?? false
-func L(_ en: String, _ pt: String) -> String { isPortuguese ? pt : en }
-
 @main
 struct SplitsApp: App {
     @StateObject private var split = Splitter()
@@ -29,6 +25,7 @@ struct SplitsApp: App {
 
     var body: some Scene {
         MenuBarExtra {
+            let _ = split.appLanguage   // ensures menu copy refreshes live when language changes
             Text(split.status)
             if let e = split.error { Text(Voice.menuError(e)) }
             if log.unseenErrors > 0 {
@@ -68,12 +65,21 @@ struct SplitsApp: App {
 }
 
 /// One part of a monitor: a virtual display plus the window that shows it over the physical region.
-/// Touched from the main thread and its capture queue only (see each property).
+/// AppKit/CALayer properties are @MainActor; capture callbacks run on `captureQueue` and coalesce
+/// the latest frame onto the main thread so no frame backlog accumulates.
 final class Half: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
+    private final class TerminationBox: @unchecked Sendable {
+        var handler: (@Sendable () -> Void)?
+    }
+
     /// The physical monitor under this part. Can change when the monitor reconnects (sleep, cable).
     var physicalID: CGDirectDisplayID
     /// Stable key of that monitor, to find it again under a new ID.
     let physicalKey: String
+    /// Position of this part along the split axis (`0..<totalParts`).
+    let partIndex: Int
+    let totalParts: Int
+    let sideBySide: Bool
     let fraction: CGRect          // portion of the physical display (0...1)
     let display: CGVirtualDisplay
     /// Size of the virtual display in points (= the physical part, in points).
@@ -84,26 +90,56 @@ final class Half: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendabl
     let name: String
     /// Size the stream is captured at: the physical part in real pixels, so the video maps 1:1.
     let captureSize: CGSize
-    var window: NSWindow?
-    var stream: SCStream?
-    /// Hosts the video and the cursor. The window's view is layer-hosting, so AppKit never touches it.
-    private let layer = CALayer()
+    @MainActor var window: NSWindow?
+    /// Hosts the video, divider edges and cursor. The window's view is layer-hosting, so AppKit never touches it.
+    @MainActor private let layer = CALayer()
     /// The captured frames. Implicit animations are off: a new frame replaces the old one at once
     /// instead of cross-fading over ~0.25 s (which made the parts look slow and smeary).
-    private let videoLayer = CALayer()
-    private let cursorLayer = CALayer()
+    @MainActor private let videoLayer = CALayer()
+    /// Optional seam divider halves (zPosition 5: above video, below cursor at zPosition 10).
+    @MainActor private let leadingDividerLayer = CALayer()
+    @MainActor private let trailingDividerLayer = CALayer()
+    @MainActor private var dividerConfig: DividerConfig
+    @MainActor private let cursorLayer = CALayer()
     /// The frame on screen and the one before it, kept alive while the compositor may use them (main thread only).
-    private var currentFrame: CVPixelBuffer?
-    private var previousFrame: CVPixelBuffer?
+    @MainActor private var currentFrame: CVPixelBuffer?
+    @MainActor private var previousFrame: CVPixelBuffer?
+    @MainActor private var cursorVisible = false
+    @MainActor private var lastCursorImage: CGImage?
     private let captureQueue: DispatchQueue
-    /// Called (from any queue) when macOS stops this part's capture with an error.
-    var onStreamError: (@Sendable (String) -> Void)?
+    /// Single-slot frame handoff from captureQueue to MainActor (drops stale frames if main lags).
+    private let frameLock = NSLock()
+    private var pendingFrame: (buffer: CVPixelBuffer, surface: IOSurfaceRef)?
+    private var frameScheduled = false
     /// Capture statistics, only touched on the capture queue.
     private var captureStart = Date()
     private var frames = 0
-    /// Set when Splits stops this part itself: a stream error after that is expected, not a problem.
+    /// Protects stream reference, lifecycle flag and callbacks across capture/main/termination queues.
     private let teardownLock = NSLock()
     private var tearingDown = false
+    private var _stream: SCStream?
+    private var _onStreamError: (@Sendable (String) -> Void)?
+    private var _onDisplayTerminated: (@Sendable () -> Void)?
+
+    var onStreamError: (@Sendable (String) -> Void)? {
+        get { teardownLock.lock(); defer { teardownLock.unlock() }; return _onStreamError }
+        set { teardownLock.lock(); defer { teardownLock.unlock() }; _onStreamError = newValue }
+    }
+
+    var onDisplayTerminated: (@Sendable () -> Void)? {
+        get { teardownLock.lock(); defer { teardownLock.unlock() }; return _onDisplayTerminated }
+        set { teardownLock.lock(); defer { teardownLock.unlock() }; _onDisplayTerminated = newValue }
+    }
+
+    var isCapturing: Bool {
+        teardownLock.lock(); defer { teardownLock.unlock() }
+        return _stream != nil
+    }
+
+    private var isTearingDown: Bool {
+        teardownLock.lock(); defer { teardownLock.unlock() }
+        return tearingDown
+    }
 
     var virtualID: CGDirectDisplayID { display.displayID }
     var virtualBounds: CGRect { CGDisplayBounds(virtualID) }
@@ -114,12 +150,18 @@ final class Half: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendabl
                       width: fraction.width * b.width, height: fraction.height * b.height).integral
     }
 
-    init(physicalID: CGDirectDisplayID, fraction: CGRect, points: CGSize, name: String, layout: MonitorLayout) {
+    @MainActor
+    init(physicalID: CGDirectDisplayID, partIndex: Int, totalParts: Int, sideBySide: Bool,
+         fraction: CGRect, points: CGSize, name: String, layout: MonitorLayout) {
         self.physicalID = physicalID
         self.physicalKey = Splitter.displayKey(physicalID)
+        self.partIndex = partIndex
+        self.totalParts = totalParts
+        self.sideBySide = sideBySide
         self.fraction = fraction
         self.name = name
         self.hiDPI = layout.hiDPI
+        self.dividerConfig = layout.divider.normalized()
         let hi = layout.hiDPI
         let mm = CGDisplayScreenSize(physicalID)
         pixelSize = points
@@ -129,6 +171,7 @@ final class Half: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendabl
         let hz = mode?.refreshRate ?? 0
 
         let w = UInt32(points.width), h = UInt32(points.height)
+        let termBox = TerminationBox()
         let desc = CGVirtualDisplayDescriptor()
         desc.queue = DispatchQueue.main
         desc.name = name
@@ -142,7 +185,7 @@ final class Half: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendabl
         desc.vendorID = Splitter.vendorID
         desc.productID = (w &* 31 &+ h &+ (hi ? 1 : 0)) & 0xFFFF
         desc.serialNum = stableID("\(Splitter.displayKey(physicalID))-\(fraction.minX)-\(fraction.minY)-\(fraction.width)-\(fraction.height)-\(hi)")
-        desc.terminationHandler = { _, _ in }
+        desc.terminationHandler = { _, _ in termBox.handler?() }
         display = CGVirtualDisplay(descriptor: desc)
         let settings = CGVirtualDisplaySettings()
         settings.hiDPI = hi ? 1 : 0
@@ -166,6 +209,7 @@ final class Half: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendabl
         refreshRate = rate
         captureQueue = DispatchQueue(label: "splits.capture.\(name)", qos: .userInteractive)
         super.init()
+        termBox.handler = { [weak self] in self?.handleDisplayTerminated() }
         SplitsLog.info(.split, "\(name): virtual display #\(display.displayID) created",
                        "on #\(physicalID) at \(SplitsLog.r(fraction.applying(CGAffineTransform(scaleX: 100, y: 100))))%, "
                        + "\(w)x\(h) pt, \(Int(rate.rounded())) Hz, sharp text \(hi ? "on" : "off"), "
@@ -174,10 +218,23 @@ final class Half: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendabl
             SplitsLog.error(.split, "\(name): macOS returned display ID 0 (the virtual display was not created)")
         }
         let still: [String: CAAction] = ["contents": NSNull(), "bounds": NSNull(), "position": NSNull(),
-                                         "frame": NSNull(), "hidden": NSNull(), "sublayers": NSNull()]
+                                         "frame": NSNull(), "hidden": NSNull(), "sublayers": NSNull(),
+                                         "backgroundColor": NSNull(), "opacity": NSNull()]
         layer.actions = still
         videoLayer.actions = still
+        leadingDividerLayer.actions = still
+        trailingDividerLayer.actions = still
         cursorLayer.actions = still
+    }
+
+    private func handleDisplayTerminated() {
+        teardownLock.lock()
+        let expected = tearingDown
+        let cb = _onDisplayTerminated
+        teardownLock.unlock()
+        guard !expected else { return }
+        SplitsLog.error(.display, "\(name): macOS terminated the virtual display unexpectedly")
+        cb?()
     }
 
     /// Forces the virtual display into its intended mode: logical size = the part's size in points,
@@ -214,6 +271,7 @@ final class Half: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendabl
     }
 
     /// Creates/repositions the window over the physical half (above that screen's menu bar).
+    @MainActor
     func placeWindow() {
         let frame = cocoaRect(physical)
         if window == nil {
@@ -234,6 +292,12 @@ final class Half: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendabl
             // Layer first, then wantsLayer: a layer-hosting view, which AppKit leaves alone
             w.contentView?.layer = layer
             w.contentView?.wantsLayer = true
+            leadingDividerLayer.zPosition = 5
+            leadingDividerLayer.isHidden = true
+            trailingDividerLayer.zPosition = 5
+            trailingDividerLayer.isHidden = true
+            layer.addSublayer(leadingDividerLayer)
+            layer.addSublayer(trailingDividerLayer)
             cursorLayer.isHidden = true
             cursorLayer.zPosition = 10
             layer.addSublayer(cursorLayer)
@@ -247,8 +311,70 @@ final class Half: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendabl
         CATransaction.setDisableActions(true)
         layer.frame = CGRect(origin: .zero, size: frame.size)
         videoLayer.frame = CGRect(origin: .zero, size: frame.size)
+        layoutDividers(in: frame.size)
         CATransaction.commit()
         window?.orderFrontRegardless()
+    }
+
+    /// Updates seam divider styling immediately without recreating virtual displays.
+    @MainActor
+    func updateDivider(_ config: DividerConfig) {
+        dividerConfig = config.normalized()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layoutDividers(in: layer.bounds.size)
+        CATransaction.commit()
+    }
+
+    /// Positions the leading/trailing halves of each internal seam inside this part's overlay layer.
+    /// Uses integer ceil/floor split so odd widths (1, 3, 5 pt) render crisply without subpixel blur.
+    @MainActor
+    private func layoutDividers(in size: CGSize) {
+        guard dividerConfig.enabled, size.width > 0, size.height > 0 else {
+            leadingDividerLayer.isHidden = true
+            trailingDividerLayer.isHidden = true
+            return
+        }
+        let totalW = CGFloat(dividerConfig.width)
+        let leadW = ceil(totalW / 2)
+        let trailW = floor(totalW / 2)
+        let color = (dividerConfig.light ? NSColor.white : NSColor.black)
+            .withAlphaComponent(CGFloat(dividerConfig.opacity)).cgColor
+
+        if partIndex > 0, leadW > 0 {
+            leadingDividerLayer.backgroundColor = color
+            leadingDividerLayer.frame = sideBySide
+                ? CGRect(x: 0, y: 0, width: leadW, height: size.height)
+                : CGRect(x: 0, y: size.height - leadW, width: size.width, height: leadW)
+            leadingDividerLayer.isHidden = false
+        } else {
+            leadingDividerLayer.isHidden = true
+        }
+
+        if partIndex < totalParts - 1, trailW > 0 {
+            trailingDividerLayer.backgroundColor = color
+            trailingDividerLayer.frame = sideBySide
+                ? CGRect(x: size.width - trailW, y: 0, width: trailW, height: size.height)
+                : CGRect(x: 0, y: 0, width: size.width, height: trailW)
+            trailingDividerLayer.isHidden = false
+        } else {
+            trailingDividerLayer.isHidden = true
+        }
+    }
+
+    private func registerStreamIfActive(_ s: SCStream) -> Bool {
+        teardownLock.withLock {
+            guard !tearingDown else { return false }
+            _stream = s
+            return true
+        }
+    }
+
+    private func clearStream(_ s: SCStream) -> Bool {
+        teardownLock.withLock {
+            if _stream === s { _stream = nil }
+            return tearingDown
+        }
     }
 
     func startCapture() async throws {
@@ -257,11 +383,13 @@ final class Half: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendabl
         var scDisplay: SCDisplay?
         var tries = 0
         for _ in 0..<30 {
+            if Task.isCancelled || isTearingDown { throw CancellationError() }
             tries += 1
             let content: SCShareableContent
             do {
                 content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
             } catch {
+                if Task.isCancelled || isTearingDown { throw CancellationError() }
                 let ns = error as NSError
                 SplitsLog.error(.capture, "\(name): ScreenCaptureKit refused to list displays",
                                 "\(ns.domain) \(ns.code): \(ns.localizedDescription) · screen recording \(CGPreflightScreenCaptureAccess())")
@@ -271,6 +399,7 @@ final class Half: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendabl
             if scDisplay != nil { break }
             try await Task.sleep(for: .milliseconds(200))
         }
+        if Task.isCancelled || isTearingDown { throw CancellationError() }
         guard let scDisplay else {
             SplitsLog.error(.capture, "\(name): virtual display #\(virtualID) never showed up in ScreenCaptureKit",
                             "\(tries) tries over \(SplitsLog.ms(since: t0)) ms")
@@ -292,14 +421,25 @@ final class Half: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendabl
         captureQueue.async { self.captureStart = started; self.frames = 0 }
         do {
             try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: captureQueue)
+            if Task.isCancelled || !registerStreamIfActive(s) {
+                throw CancellationError()
+            }
             try await s.startCapture()
         } catch {
+            let expected = clearStream(s) || Task.isCancelled
+            if expected || error is CancellationError { throw CancellationError() }
             let ns = error as NSError
             SplitsLog.error(.capture, "\(name): capture did not start",
                             "\(ns.domain) \(ns.code): \(ns.localizedDescription) · screen recording \(CGPreflightScreenCaptureAccess())")
             throw error
         }
-        stream = s
+        // If teardown or cancellation happened while startCapture() was awaiting, stop immediately so
+        // no orphan SCStream (and recording indicator) can leak.
+        if isTearingDown || Task.isCancelled {
+            try? await s.stopCapture()
+            _ = clearStream(s)
+            throw CancellationError()
+        }
         SplitsLog.info(.capture, "\(name): capture started", "\(cfg.width)x\(cfg.height) px at \(Int(refreshRate.rounded())) fps max, \(SplitsLog.ms(since: started)) ms")
     }
 
@@ -308,13 +448,14 @@ final class Half: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendabl
         let ns = error as NSError
         teardownLock.lock()
         let expected = tearingDown
+        let cb = _onStreamError
         teardownLock.unlock()
         if expected {
             SplitsLog.debug(.capture, "\(name): capture ended while being removed", "\(ns.domain) \(ns.code)")
             return
         }
         SplitsLog.error(.capture, "\(name): macOS stopped the capture", "\(ns.domain) \(ns.code): \(ns.localizedDescription)")
-        onStreamError?(ns.localizedDescription)
+        cb?(ns.localizedDescription)
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer buffer: CMSampleBuffer, of type: SCStreamOutputType) {
@@ -324,15 +465,19 @@ final class Half: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendabl
               let pb = buffer.imageBuffer,
               let surface = CVPixelBufferGetIOSurface(pb)?.takeUnretainedValue() else { return }
         // Shown on the main thread (layer updates from a background thread made the parts flash),
-        // with animations off. The previous frame stays retained too: the compositor can still be
-        // showing it, and releasing it early lets the capture pool reuse that surface mid-display.
-        DispatchQueue.main.async { [self] in
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            videoLayer.contents = surface
-            CATransaction.commit()
-            previousFrame = currentFrame
-            currentFrame = pb
+        // with animations off and single-slot coalescing so stale frames never pile up on main.
+        // The previous frame stays retained too: the compositor can still be showing it, and
+        // releasing it early lets the capture pool reuse that surface mid-display.
+        let schedule: Bool
+        frameLock.lock()
+        pendingFrame = (pb, surface)
+        schedule = !frameScheduled
+        frameScheduled = true
+        frameLock.unlock()
+        if schedule {
+            DispatchQueue.main.async { [self] in
+                MainActor.assumeIsolated { self.presentPendingFrame() }
+            }
         }
         frames += 1
         if frames == 1 {
@@ -341,34 +486,76 @@ final class Half: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendabl
         }
     }
 
-    /// Draws the cursor at v (global coordinates on the virtual display), or hides it when nil.
-    func showCursor(at v: CGPoint?, image: CGImage?, size: CGSize, hotSpot: CGPoint) {
+    @MainActor
+    private func presentPendingFrame() {
+        frameLock.lock()
+        let next = pendingFrame
+        pendingFrame = nil
+        frameScheduled = false
+        frameLock.unlock()
+        guard let next, !isTearingDown else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        if let v, let image, virtualBounds.contains(v) {
-            let vb = virtualBounds
-            let sx = layer.bounds.width / vb.width, sy = layer.bounds.height / vb.height
-            let x = (v.x - vb.minX) * sx - hotSpot.x
-            let y = layer.bounds.height - (v.y - vb.minY) * sy - (size.height - hotSpot.y)   // layer origin is bottom-left
-            cursorLayer.contents = image
-            cursorLayer.frame = CGRect(x: x, y: y, width: size.width, height: size.height)
-            cursorLayer.isHidden = false
-        } else {
+        videoLayer.contents = next.surface
+        CATransaction.commit()
+        previousFrame = currentFrame
+        currentFrame = next.buffer
+    }
+
+    /// Draws the cursor at v (global coordinates on the virtual display), or hides it when nil.
+    @MainActor
+    func showCursor(at v: CGPoint?, image: CGImage?, size: CGSize, hotSpot: CGPoint) {
+        guard let v, let image, virtualBounds.contains(v) else {
+            guard cursorVisible else { return }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
             cursorLayer.isHidden = true
+            CATransaction.commit()
+            cursorVisible = false
+            return
+        }
+        let vb = virtualBounds
+        guard vb.width > 0, vb.height > 0 else { return }
+        let sx = layer.bounds.width / vb.width, sy = layer.bounds.height / vb.height
+        let x = (v.x - vb.minX) * sx - hotSpot.x
+        let y = layer.bounds.height - (v.y - vb.minY) * sy - (size.height - hotSpot.y)   // layer origin is bottom-left
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if lastCursorImage !== image {
+            cursorLayer.contents = image
+            lastCursorImage = image
+        }
+        cursorLayer.frame = CGRect(x: x, y: y, width: size.width, height: size.height)
+        if !cursorVisible {
+            cursorLayer.isHidden = false
+            cursorVisible = true
         }
         CATransaction.commit()
     }
 
+    @MainActor
     func teardown() {
         teardownLock.lock()
         tearingDown = true
+        let activeStream = _stream
+        _stream = nil
+        _onStreamError = nil
+        _onDisplayTerminated = nil
         teardownLock.unlock()
+        frameLock.lock()
+        pendingFrame = nil
+        frameLock.unlock()
         let name = name
-        stream?.stopCapture { error in
+        activeStream?.stopCapture { error in
             if let error { SplitsLog.warning(.capture, "\(name): stopping the capture failed", error.localizedDescription) }
         }
         window?.orderOut(nil)
-        DispatchQueue.main.async { self.currentFrame = nil; self.previousFrame = nil }
+        window?.close()
+        window = nil
+        currentFrame = nil
+        previousFrame = nil
+        cursorVisible = false
+        lastCursorImage = nil
         captureQueue.async {
             let secs = Date().timeIntervalSince(self.captureStart)
             let fps = secs > 0 ? Double(self.frames) / secs : 0
@@ -418,12 +605,36 @@ final class Splitter: ObservableObject {
         }
     }
     @Published var openAtLogin = SMAppService.mainApp.status == .enabled
+    /// How long a missing split monitor is waited for before its parts are removed (standby / OLED refresh).
+    @Published var reconnectGrace: TimeInterval = {
+        let saved = UserDefaults.standard.double(forKey: Splitter.reconnectGraceDefaultsKey)
+        return saved >= 15 ? saved : 120
+    }() {
+        didSet {
+            let clamped = max(15, reconnectGrace)
+            if clamped != reconnectGrace { reconnectGrace = clamped; return }
+            UserDefaults.standard.set(clamped, forKey: Self.reconnectGraceDefaultsKey)
+            if clamped != oldValue { SplitsLog.info(.settings, "Disconnect grace: \(Int(clamped)) s") }
+        }
+    }
+    /// UI language preference (follows macOS by default, applies immediately).
+    @Published var appLanguage: AppLanguage = Localization.preference {
+        didSet {
+            guard appLanguage != oldValue else { return }
+            Localization.preference = appLanguage
+            SplitsLog.info(.settings, "Language changed to \(appLanguage.rawValue) (resolved: \(Localization.active.rawValue))")
+            status = busy ? Voice.adjusting : (active ? Voice.split(halves.count) : Voice.joined)
+            SettingsWindow.updateTitle()
+            refreshExternals()
+        }
+    }
 
     /// Bumped on every saved layout change, so views that read `layout(for:)` refresh.
     @Published private(set) var layoutVersion = 0
 
     nonisolated static let selectedDefaultsKey = "selectedDisplays"
     nonisolated static let autoDefaultsKey = "autoSplit"
+    nonisolated static let reconnectGraceDefaultsKey = "reconnectGraceSeconds"
 
     /// The parts currently shown (all monitors). Changing it refreshes `externals` (isSplit).
     private var halves: [Half] = [] {
@@ -443,17 +654,25 @@ final class Splitter: ObservableObject {
     private var needsRecovery = false
     /// Seconds between saves of the window positions while split (crash recovery).
     private var sessionTick = 0
+    /// Guards against overlapping off-main Accessibility sweeps or session saves.
+    private var sweepInFlight = false
+    private var sessionSaveInFlight = false
+    /// Monotonic generation bumped by `stop()` so cancelled/stale async operations bail out cleanly.
+    private var operationGen: UInt64 = 0
+    private var activeTask: Task<Void, Never>?
     /// True while the screens sleep or the session is locked: display changes are ignored.
     private var screensAway = false
     /// When a split monitor went missing (nil while all are connected).
     private var missingSince: Date?
-    /// How long a missing split monitor is waited for before its parts are removed.
-    nonisolated static let reconnectGrace: TimeInterval = 120
     /// Sweeper statistics since the split started (logged every minute and on join).
     private var sweepStats = (runs: 0, busy: 0, moved: 0, failed: 0, since: Date())
     /// Why the last display check stopped early ("busy", "away", "noDisplay", "permissions"), so a
     /// check that keeps retrying logs once per state instead of every few seconds.
     private var waitingFor: String?
+
+    private func checkAlive(_ gen: UInt64) throws {
+        guard !Task.isCancelled, gen == operationGen else { throw CancellationError() }
+    }
 
     private func logWait(_ state: String, _ message: String, _ details: String? = nil, level: LogLevel = .debug) {
         guard waitingFor != state else { return }
@@ -559,17 +778,24 @@ final class Splitter: ObservableObject {
     /// parts disappear. (⌃⌥⌘J uses `stop()` directly: immediate, best effort.)
     func join(then done: (() -> Void)? = nil) {
         guard active, !busy else { if !active { done?() }; return }
-        run(.join) {
+        run(.join) { gen in
             let t0 = Date()
             SplitsLog.info(.join, "Joining \(self.halves.count) parts")
             self.windowSweeper?.invalidate()   // it would move the windows straight back
             self.windowSweeper = nil
-            await WindowMover.moveAsync(self.halves.map { ($0.virtualBounds, $0.physical) }, joining: true)
+            self.router?.stop()
+            self.router = nil
+            let pairs = WindowMover.makePairs(self.halves.map { ($0.virtualBounds, $0.physical) })
+            let appPIDs = WindowMover.candidatePIDs()
+            await WindowMover.moveAsync(pairs, appPIDs: appPIDs, joining: true)
+            WindowMover.moveOwn(self.halves.map { ($0.virtualBounds, $0.physical) })
+            try self.checkAlive(gen)
             let full = WindowMover.takeFullScreenToRestore()
-            self.stop(moveWindows: false, reason: "join")
+            self.stop(moveWindows: false, reason: "join", bumpGeneration: false)
             if !full.isEmpty {
                 try await Task.sleep(for: .milliseconds(1500))   // let the parts disappear first
-                WindowMover.enterFullScreen(full)
+                try self.checkAlive(gen)
+                await WindowMover.enterFullScreenAsync(full)
             }
             SplitsLog.info(.join, "Joined", "\(SplitsLog.ms(since: t0)) ms")
             done?()
@@ -592,7 +818,7 @@ final class Splitter: ObservableObject {
         if on { selectedKeys.insert(key) } else { selectedKeys.remove(key) }
         UserDefaults.standard.set(Array(selectedKeys), forKey: Self.selectedDefaultsKey)
         guard active else { return }
-        if on { run { try await self.add([id]) } } else { run(.join) { try await self.remove(id) } }
+        if on { run { gen in try await self.add([id], gen: gen) } } else { run(.join) { gen in try await self.remove(id, gen: gen) } }
     }
 
     /// Same as `setSelected(_:_:)`, by stable key (for the settings window).
@@ -624,7 +850,66 @@ final class Splitter: ObservableObject {
         guard new != old, let id = externals.first(where: { $0.key == key })?.id,
               halves.contains(where: { $0.physicalID == id }) else { return }
         SplitsLog.info(.layout, "Re-splitting #\(id) with the new layout")
-        run(.layout) { try await self.replace(id) }
+        run(.layout) { gen in try await self.replace(id, gen: gen) }
+    }
+
+    /// Atomically saves a monitor's layout and auto-split selection. Structural changes (geometry,
+    /// HiDPI, refresh rate) trigger a single split/join/re-split; divider and wallpaper changes
+    /// apply live without recreating virtual displays.
+    func applyConfiguration(layout: MonitorLayout, selected on: Bool, for key: String) {
+        let size = externals.first { $0.key == key }?.size
+        var candidate = size.map { layout.normalized(on: $0) } ?? layout.normalized()
+        candidate.wallpaper = WallpaperManager.persistSelections(candidate.wallpaper, displayKey: key)
+        let newLayout = size.map { candidate.normalized(on: $0) } ?? candidate.normalized()
+        let oldLayout = self.layout(for: key)
+        let layoutChanged = newLayout != oldLayout
+        let needsResplit = newLayout.requiresResplit(comparedTo: oldLayout)
+
+        LayoutStore.save(newLayout, for: key)
+        layoutVersion += 1
+        if layoutChanged { SplitsLog.info(.layout, "Layout saved for \(key)", newLayout.logSummary) }
+
+        let oldSelected = selectedKeys.contains(key)
+        let selectionChanged = on != oldSelected
+        if selectionChanged {
+            let name = externals.first { $0.key == key }?.name ?? key
+            SplitsLog.info(.settings, "\(on ? "Chose" : "Unchose") \(name) to split", key)
+            if on { selectedKeys.insert(key) } else { selectedKeys.remove(key) }
+            UserDefaults.standard.set(Array(selectedKeys), forKey: Self.selectedDefaultsKey)
+        }
+
+        guard active, let display = externals.first(where: { $0.key == key }) else { return }
+        let id = display.id
+        let activeParts = halves.filter { $0.physicalID == id }.sorted { $0.partIndex < $1.partIndex }
+        let isSplit = !activeParts.isEmpty
+        if on && !isSplit {
+            SplitsLog.info(.split, "Applying configuration: splitting #\(id)")
+            run { gen in try await self.add([id], gen: gen) }
+        } else if !on && isSplit {
+            SplitsLog.info(.join, "Applying configuration: joining #\(id)")
+            run(.join) { gen in try await self.remove(id, gen: gen) }
+        } else if on && isSplit && needsResplit {
+            SplitsLog.info(.layout, "Applying configuration: re-splitting #\(id) with the new layout")
+            run(.layout) { gen in try await self.replace(id, gen: gen) }
+        } else if on && isSplit {
+            if newLayout.divider != oldLayout.divider {
+                activeParts.forEach { $0.updateDivider(newLayout.divider) }
+                SplitsLog.info(.layout, "Updated divider on #\(id) live",
+                               newLayout.divider.enabled
+                                   ? "\(Int(newLayout.divider.width)) pt, \(Int((newLayout.divider.opacity * 100).rounded()))%, \(newLayout.divider.light ? "light" : "dark")"
+                                   : "off")
+            }
+            if newLayout.wallpaper != oldLayout.wallpaper && newLayout.wallpaper.mode != .system {
+                let gen = operationGen
+                let partsInfo = activeParts.map { (virtualID: $0.virtualID, fraction: $0.fraction) }
+                let pxSize = display.pixelSize
+                Task { @MainActor in
+                    guard gen == self.operationGen else { return }
+                    await WallpaperManager.apply(layout: newLayout, displayKey: key,
+                                                 monitorPixelSize: pxSize, parts: partsInfo)
+                }
+            }
+        }
     }
 
     func setOpenAtLogin(_ on: Bool) {
@@ -696,18 +981,19 @@ final class Splitter: ObservableObject {
         if !gone.isEmpty {
             // Monitors in standby disconnect and can take a while to come back after a wake. Keep the
             // parts (and the windows on them) for a grace period before treating it as an unplug.
+            let grace = reconnectGrace
             let since = missingSince ?? Date()
             if missingSince == nil {
-                SplitsLog.warning(.display, "Split monitor offline: waiting up to \(Int(Self.reconnectGrace)) s for it to come back",
+                SplitsLog.warning(.display, "Split monitor offline: waiting up to \(Int(grace)) s for it to come back",
                                   gone.map { id in "#\(id) " + (halves.first { $0.physicalID == id }?.physicalKey ?? "?") }.joined(separator: ", "))
             }
             missingSince = since
-            if Date().timeIntervalSince(since) < Self.reconnectGrace {
+            if Date().timeIntervalSince(since) < grace {
                 scheduleCheck(after: 5)
                 return
             }
             missingSince = nil
-            SplitsLog.warning(.display, "Split monitor still offline after \(Int(Self.reconnectGrace)) s: treating it as unplugged",
+            SplitsLog.warning(.display, "Split monitor still offline after \(Int(grace)) s: treating it as unplugged",
                               gone.map { "#\($0)" }.joined(separator: ", "))
             dropDisconnected(gone)
             scheduleCheck()   // plugged-in monitors are handled on the next pass
@@ -723,9 +1009,13 @@ final class Splitter: ObservableObject {
         if needsRecovery && !active && Permissions.accessibility {
             needsRecovery = false
             let saved = SplitSession.load()
+            let screens = WindowMover.screenInfos()
+            let appPIDs = WindowMover.candidatePIDs()
             SplitsLog.info(.session, "Crash recovery: putting \(saved.count) windows back")
-            WindowMover.recover(saved)
             SplitSession.clear()
+            Task {
+                await WindowMover.recoverAsync(saved, screens: screens, appPIDs: appPIDs)
+            }
         }
 
         let connected = Set(externals.map(\.key))
@@ -734,7 +1024,7 @@ final class Splitter: ObservableObject {
         if autoSplit && !Permissions.allGranted {
             logWait("permissions", "Auto-split waiting for permissions: checking every 3 s",
                     "accessibility \(Permissions.accessibility), screen recording \(Permissions.screenRecording)", level: .info)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in self?.scheduleCheck() }
+            scheduleCheck(after: 3)
             return
         }
         if waitingFor == "permissions" {
@@ -765,7 +1055,7 @@ final class Splitter: ObservableObject {
                        ids.map { "#\($0)" }.joined(separator: ", "))
         if active {
             for id in ids { originalOrigins[id] = CGDisplayBounds(id).origin }
-            run { try await self.add(ids) }
+            run { gen in try await self.add(ids, gen: gen) }
         } else {
             start(ids)
         }
@@ -782,10 +1072,12 @@ final class Splitter: ObservableObject {
         halves.removeAll { gone.contains($0.physicalID) }
         gone.forEach { originalOrigins.removeValue(forKey: $0) }
         if halves.isEmpty { stop(moveWindows: false, reason: "monitor unplugged"); return }
-        run(.display) {
+        run(.display) { gen in
             try await Task.sleep(for: .milliseconds(1500))
+            try self.checkAlive(gen)
             self.restoreArrangement(self.originalOrigins)
             try await Task.sleep(for: .milliseconds(500))
+            try self.checkAlive(gen)
             self.halves.forEach { $0.placeWindow() }
             try self.restartRouter()
         }
@@ -806,48 +1098,76 @@ final class Splitter: ObservableObject {
         SplitSession.markActive()
         screenObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in self?.halves.forEach { $0.placeWindow() } }
+            Task { @MainActor in
+                self?.halves.forEach { $0.placeWindow() }
+                self?.router?.refreshGeometry()
+            }
         }
         // Windows opened later (dialogs, new app windows) can land on the covered physical display,
-        // hidden under the halves: move them into the matching half.
+        // hidden under the halves: move them into the matching half off the main thread so a hung
+        // app never stalls the UI or pointer routing.
         windowSweeper = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self, !self.busy, !self.halves.isEmpty else { return }
-                let t = Date()
-                let r = WindowMover.sweep(self.halves.map { ($0.physical, $0.virtualBounds) })
-                self.sweepStats.runs += 1
-                if r.apps > 0 { self.sweepStats.busy += 1 }
-                self.sweepStats.moved += r.moved
-                self.sweepStats.failed += r.failed
-                if r.moved > 0 {
-                    SplitsLog.info(.window, "Sweeper moved \(r.moved) window\(r.moved == 1 ? "" : "s") off the covered monitor",
-                                   "\(r.apps) apps checked, \(SplitsLog.ms(since: t)) ms")
-                }
-                if self.sweepStats.runs % 60 == 0 { self.logSweepStats() }
                 self.sessionTick += 1
-                if self.sessionTick % 5 == 0 { self.saveSession() }
+                let shouldSaveSession = self.sessionTick % 5 == 0
+                if !self.sweepInFlight {
+                    self.sweepInFlight = true
+                    let rawPairs = self.halves.map { ($0.physical, $0.virtualBounds) }
+                    let pairs = WindowMover.makePairs(rawPairs)
+                    let appPIDs = WindowMover.candidatePIDs()
+                    let t = Date()
+                    Task {
+                        let r = await WindowMover.sweepAsync(pairs, appPIDs: appPIDs)
+                        await MainActor.run {
+                            self.sweepInFlight = false
+                            if r.moved > 0 || self.active { WindowMover.moveOwn(rawPairs) }
+                            self.sweepStats.runs += 1
+                            if r.apps > 0 { self.sweepStats.busy += 1 }
+                            self.sweepStats.moved += r.moved
+                            self.sweepStats.failed += r.failed
+                            if r.moved > 0 {
+                                SplitsLog.info(.window, "Sweeper moved \(r.moved) window\(r.moved == 1 ? "" : "s") off the covered monitor",
+                                               "\(r.apps) apps checked, \(SplitsLog.ms(since: t)) ms")
+                            }
+                            if self.sweepStats.runs % 60 == 0 { self.logSweepStats() }
+                        }
+                    }
+                }
+                if shouldSaveSession { self.saveSession() }
             }
         }
         let selectedNow = selected
         let ids: [CGDirectDisplayID] = only
             ?? Self.physicalDisplays().filter { CGDisplayIsBuiltin($0) == 0 && selectedNow.contains($0) }
         SplitsLog.info(.split, "Splitting \(ids.count) monitor\(ids.count == 1 ? "" : "s")", only == nil ? "chosen monitors" : "automatic")
-        run { try await self.add(ids) }
+        run { gen in try await self.add(ids, gen: gen) }
     }
 
     /// Runs one change at a time, showing progress and undoing everything on failure.
-    private func run(_ category: LogCategory = .split, _ work: @escaping () async throws -> Void) {
+    private func run(_ category: LogCategory = .split, _ work: @escaping @MainActor (UInt64) async throws -> Void) {
+        let gen = operationGen
         busy = true
         status = Voice.adjusting
-        Task {
-            do { try await work() } catch {
+        activeTask?.cancel()
+        activeTask = Task {
+            do {
+                try await work(gen)
+            } catch is CancellationError {
+                SplitsLog.debug(category, "Operation cancelled")
+                return
+            } catch {
+                guard gen == self.operationGen else { return }
                 let ns = error as NSError
                 SplitsLog.error(category, "Failed: \(error.localizedDescription). Joined everything to stay safe",
                                 "\(ns.domain) \(ns.code), \(self.halves.count) parts at the time")
                 self.stop(reason: "error")
                 self.error = error.localizedDescription
+                return
             }
+            guard gen == self.operationGen else { return }
             busy = false
+            activeTask = nil
             if active && halves.isEmpty { self.stop(moveWindows: false, reason: "nothing left split") }   // nothing left split
             if active { status = Voice.split(halves.count) }
         }
@@ -855,7 +1175,7 @@ final class Splitter: ObservableObject {
 
     /// Splits the given displays with their saved layouts (default: landscape left/right, portrait
     /// top/bottom, two equal parts).
-    private func add(_ ids: [CGDirectDisplayID]) async throws {
+    private func add(_ ids: [CGDirectDisplayID], gen: UInt64) async throws {
         let ids = ids.filter { id in !halves.contains { $0.physicalID == id } }
         guard !ids.isEmpty else { return }
         let t0 = Date()
@@ -875,17 +1195,25 @@ final class Splitter: ObservableObject {
         }
         // Remember where every window is BEFORE anything changes: macOS shuffles windows when
         // displays appear. Full-screen windows leave full screen first and will fill their part.
-        await WindowMover.leaveFullScreen(on: sources)
-        let snaps = WindowMover.snapshot(sources)
+        let srcVisible = sources.map(WindowMover.visibleFrame)
+        let appPIDs = WindowMover.candidatePIDs()
+        await WindowMover.leaveFullScreenAsync(on: sources, appPIDs: appPIDs)
+        try checkAlive(gen)
+        let snaps = await WindowMover.snapshotAsync(sources, sourceVisible: srcVisible, appPIDs: WindowMover.candidatePIDs())
+        try checkAlive(gen)
         SplitsLog.info(.window, "\(snaps.count) window\(snaps.count == 1 ? "" : "s") recorded before the split",
                        "\(snaps.filter(\.fill).count) filling their region")
 
         var added: [Half] = []
         var used = Set(halves.map(\.name))
         for (id, layout) in plans {
-            for part in layout.partRects(on: CGDisplayBounds(id).size) {
+            let boundsSize = CGDisplayBounds(id).size
+            let side = layout.isSideBySide(on: boundsSize)
+            let rects = layout.partRects(on: boundsSize)
+            for (idx, part) in rects.enumerated() {
                 let name = Self.freeName(&used)
-                added.append(Half(physicalID: id, fraction: part.fraction, points: part.points, name: name, layout: layout))
+                added.append(Half(physicalID: id, partIndex: idx, totalParts: rects.count, sideBySide: side,
+                                  fraction: part.fraction, points: part.points, name: name, layout: layout))
             }
         }
         guard !added.isEmpty else {
@@ -896,22 +1224,53 @@ final class Splitter: ObservableObject {
             h.onStreamError = { [weak self] message in
                 Task { @MainActor in self?.error = Voice.captureStopped(message) }
             }
+            h.onDisplayTerminated = { [weak self] in
+                Task { @MainActor in
+                    guard let self, self.active else { return }
+                    self.stop(reason: "virtual display terminated")
+                    self.error = Voice.virtualDisplayTerminated
+                }
+            }
         }
         halves += added
         try await Task.sleep(for: .milliseconds(1500))   // let macOS finish rearranging
+        try checkAlive(gen)
         added.forEach { $0.forceNativeMode() }
         restoreArrangement(originalOrigins)
         try await Task.sleep(for: .milliseconds(1000))
-        for h in added { try await h.startCapture() }
+        try checkAlive(gen)
+        for h in added {
+            try checkAlive(gen)
+            try await h.startCapture()
+        }
+        try checkAlive(gen)
         halves.forEach { $0.placeWindow() }
         try restartRouter()
+        // Apply configured wallpapers (span or individual) onto the newly created virtual displays.
+        for (id, layout) in plans where layout.wallpaper.mode != .system {
+            let key = Self.displayKey(id)
+            let mode = CGDisplayCopyDisplayMode(id)
+            let b = CGDisplayBounds(id)
+            let pxSize = CGSize(width: mode?.pixelWidth ?? Int(b.width), height: mode?.pixelHeight ?? Int(b.height))
+            let partsInfo = added.filter { $0.physicalID == id }
+                .sorted { $0.partIndex < $1.partIndex }
+                .map { (virtualID: $0.virtualID, fraction: $0.fraction) }
+            Task { @MainActor in
+                guard gen == self.operationGen else { return }
+                await WallpaperManager.apply(layout: layout, displayKey: key,
+                                             monitorPixelSize: pxSize, parts: partsInfo)
+            }
+        }
         // Windows: physical regions -> parts, same place and size. The sweeper retries stubborn ones.
         let destinations = added.map(\.virtualBounds)
+        let destVisible = destinations.map(WindowMover.visibleFrame)
+        let destScreenVisible = destinations.map(WindowMover.screenVisibleFrame)
         for (h, d) in zip(added, destinations) {
             SplitsLog.debug(.split, "\(h.name): shown over \(SplitsLog.r(h.physical)), virtual at \(SplitsLog.r(d))")
             if d.isEmpty { SplitsLog.warning(.split, "\(h.name): virtual display has no bounds (#\(h.virtualID))") }
         }
-        let moved = WindowMover.apply(snaps, to: destinations)
+        let moved = await WindowMover.applyAsync(snaps, to: destinations, destVisible: destVisible, destScreenVisible: destScreenVisible)
+        try checkAlive(gen)
         SplitsLog.info(.window, "Windows into the parts: \(moved.moved) moved, \(moved.failed) not yet",
                        moved.failed > 0 ? "the sweeper retries every second" : nil)
         WindowMover.moveOwn(Array(zip(sources, destinations)))
@@ -921,7 +1280,8 @@ final class Splitter: ObservableObject {
         let full = WindowMover.takeFullScreenToRestore()
         if !full.isEmpty {
             try await Task.sleep(for: .milliseconds(800))
-            WindowMover.enterFullScreen(full)
+            try checkAlive(gen)
+            await WindowMover.enterFullScreenAsync(full)
         }
         SplitsLog.info(.split, "Split done: \(added.count) new parts, \(halves.count) in total", "\(SplitsLog.ms(since: t0)) ms")
     }
@@ -932,15 +1292,24 @@ final class Splitter: ObservableObject {
     private var savedSignature: [String] = []
 
     private func saveSession() {
-        guard active, !halves.isEmpty else { return }
-        let regions = halves.map(\.virtualBounds)
-        let signature = WindowMover.cgSignature(on: regions)
-        guard signature != savedSignature else { return }
-        savedSignature = signature
-        let entries = WindowMover.sessionEntries(halves.map { ($0.virtualBounds, $0.physical) },
-                                                 only: WindowMover.pids(on: regions))
-        SplitSession.save(entries)
-        SplitsLog.debug(.session, "Recovery session saved", "\(entries.count) windows")
+        guard active, !halves.isEmpty, !sessionSaveInFlight else { return }
+        sessionSaveInFlight = true
+        let pairs = WindowMover.makePairs(halves.map { ($0.virtualBounds, $0.physical) })
+        let appPIDs = WindowMover.candidatePIDs()
+        let prevSig = savedSignature
+        let gen = operationGen
+        Task {
+            let result = await WindowMover.computeSessionUpdateAsync(pairs: pairs, appPIDs: appPIDs, previousSignature: prevSig)
+            await MainActor.run {
+                self.sessionSaveInFlight = false
+                guard gen == self.operationGen, self.active else { return }
+                if let (sig, entries) = result {
+                    self.savedSignature = sig
+                    SplitSession.save(entries)
+                    SplitsLog.debug(.session, "Recovery session saved", "\(entries.count) windows")
+                }
+            }
+        }
     }
 
     /// "Splits 1", "Splits 2"…: the lowest number not in use.
@@ -953,41 +1322,57 @@ final class Splitter: ObservableObject {
     }
 
     /// Re-splits one monitor (after its layout changed) without joining the others.
-    private func replace(_ id: CGDirectDisplayID) async throws {
+    private func replace(_ id: CGDirectDisplayID, gen: UInt64) async throws {
         let gone = halves.filter { $0.physicalID == id }
         guard !gone.isEmpty else { return }
         SplitsLog.info(.layout, "Re-split #\(id): joining its \(gone.count) parts first")
         router?.stop()
         router = nil
-        await WindowMover.moveAsync(gone.map { ($0.virtualBounds, $0.physical) }, joining: true)   // windows: old parts -> physical display
+        let rawPairs = gone.map { ($0.virtualBounds, $0.physical) }
+        let pairs = WindowMover.makePairs(rawPairs)
+        await WindowMover.moveAsync(pairs, appPIDs: WindowMover.candidatePIDs(), joining: true)   // windows: old parts -> physical display
+        WindowMover.moveOwn(rawPairs)
+        try checkAlive(gen)
         gone.forEach { $0.teardown() }
         halves.removeAll { $0.physicalID == id }
         try await Task.sleep(for: .milliseconds(1500))   // let the old virtual displays disappear
-        try await add([id])
+        try checkAlive(gen)
+        try await add([id], gen: gen)
     }
 
     /// Joins one display: brings its windows back, removes its halves and keeps the others.
-    private func remove(_ id: CGDirectDisplayID) async throws {
+    private func remove(_ id: CGDirectDisplayID, gen: UInt64) async throws {
         let gone = halves.filter { $0.physicalID == id }
         guard !gone.isEmpty else { return }
         let t0 = Date()
         SplitsLog.info(.join, "Joining #\(id) only (\(gone.count) parts)")
-        await WindowMover.moveAsync(gone.map { ($0.virtualBounds, $0.physical) }, joining: true)   // windows: parts -> physical display
+        router?.stop()
+        router = nil
+        let rawPairs = gone.map { ($0.virtualBounds, $0.physical) }
+        let pairs = WindowMover.makePairs(rawPairs)
+        await WindowMover.moveAsync(pairs, appPIDs: WindowMover.candidatePIDs(), joining: true)   // windows: parts -> physical display
+        WindowMover.moveOwn(rawPairs)
+        try checkAlive(gen)
         let full = WindowMover.takeFullScreenToRestore()
         gone.forEach { $0.teardown() }
         halves.removeAll { $0.physicalID == id }
         if halves.isEmpty {
-            stop(moveWindows: false, reason: "last monitor joined")
-            try await Task.sleep(for: .milliseconds(1500))
-            WindowMover.enterFullScreen(full)
+            stop(moveWindows: false, reason: "last monitor joined", bumpGeneration: false)
+            if !full.isEmpty {
+                try await Task.sleep(for: .milliseconds(1500))
+                try checkAlive(gen)
+                await WindowMover.enterFullScreenAsync(full)
+            }
             return
         }
         try await Task.sleep(for: .milliseconds(1500))
+        try checkAlive(gen)
         restoreArrangement(originalOrigins)
         try await Task.sleep(for: .milliseconds(500))
+        try checkAlive(gen)
         halves.forEach { $0.placeWindow() }
         try restartRouter()
-        WindowMover.enterFullScreen(full)
+        await WindowMover.enterFullScreenAsync(full)
         saveSession()
         SplitsLog.info(.join, "Joined #\(id), \(halves.count) parts still split", "\(SplitsLog.ms(since: t0)) ms")
     }
@@ -1068,7 +1453,13 @@ final class Splitter: ObservableObject {
     /// Joins everything at once. Windows are moved best effort without waiting for full-screen
     /// animations (emergency ⌃⌥⌘J, errors); `join()` is the careful path. `moveWindows: false` when
     /// the windows were already moved or the monitor was unplugged (no physical place to go).
-    func stop(moveWindows: Bool = true, reason: String = "join") {
+    func stop(moveWindows: Bool = true, reason: String = "join", bumpGeneration: Bool = true) {
+        if bumpGeneration {
+            operationGen &+= 1
+            activeTask?.cancel()
+            activeTask = nil
+            busy = false
+        }
         if active || !halves.isEmpty {
             SplitsLog.info(.join, "Joining at once (\(reason))",
                            "\(halves.count) parts, " + (moveWindows ? "windows moved best effort" : "windows already moved or monitor gone"))
@@ -1078,11 +1469,17 @@ final class Splitter: ObservableObject {
         windowSweeper = nil
         router?.stop()
         router = nil
-        if moveWindows && !halves.isEmpty { WindowMover.move(halves.map { ($0.virtualBounds, $0.physical) }, joining: true) }   // halves -> physical
+        if moveWindows && !halves.isEmpty {
+            let rawPairs = halves.map { ($0.virtualBounds, $0.physical) }
+            let pairs = WindowMover.makePairs(rawPairs)
+            WindowMover.moveEmergency(pairs, appPIDs: WindowMover.candidatePIDs(), joining: true)
+            WindowMover.moveOwn(rawPairs)
+        }
         if let o = screenObserver { NotificationCenter.default.removeObserver(o) }
         screenObserver = nil
         halves.forEach { $0.teardown() }
         halves.removeAll()   // releasing the CGVirtualDisplay removes the virtual display
+        savedSignature.removeAll()
         WindowMover.reset()
         SplitSession.clear()   // joined cleanly: nothing to recover at the next launch
         active = false
@@ -1099,7 +1496,7 @@ final class Splitter: ObservableObject {
     func diagnostics() -> [String] {
         var out: [String] = []
         out.append("Permissions: accessibility \(Permissions.accessibility ? "yes" : "no"), screen recording \(Permissions.screenRecording ? "yes" : "no")")
-        out.append("Split automatically: \(autoSplit ? "on" : "off") · open at login: \(openAtLogin ? "on" : "off")")
+        out.append("Split automatically: \(autoSplit ? "on" : "off") · open at login: \(openAtLogin ? "on" : "off") · disconnect grace: \(Int(reconnectGrace)) s · language: \(appLanguage.rawValue)")
         out.append("State: \(active ? "split" : "joined")\(busy ? ", busy" : "")\(screensAway ? ", screens away" : "")"
                    + (missingSince.map { ", monitor missing for \(Int(Date().timeIntervalSince($0))) s" } ?? "")
                    + (error.map { " · last error: \($0)" } ?? ""))
@@ -1116,7 +1513,7 @@ final class Splitter: ObservableObject {
         for h in halves {
             out.append("  \(h.name): #\(h.virtualID) on #\(h.physicalID) · over \(SplitsLog.r(h.physical)) · virtual \(SplitsLog.r(h.virtualBounds))"
                        + " · \(Int(h.refreshRate.rounded())) Hz · sharp text \(h.hiDPI ? "on" : "off") · capture \(Int(h.captureSize.width))x\(Int(h.captureSize.height)) px"
-                       + (h.stream == nil ? " · NOT capturing" : ""))
+                       + (h.isCapturing ? "" : " · NOT capturing"))
         }
         return out
     }
@@ -1170,7 +1567,7 @@ final class Splitter: ObservableObject {
     /// Active external physical displays.
     static func connectedExternals(split: Set<CGDirectDisplayID>) -> [ExternalDisplay] {
         physicalDisplays().filter { CGDisplayIsBuiltin($0) == 0 }.map { id in
-            let name = NSScreen.screens.first { ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == id }?.localizedName ?? "Display \(id)"
+            let name = NSScreen.screens.first { ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == id }?.localizedName ?? Voice.displayFallback(id)
             let b = CGDisplayBounds(id)
             let mode = CGDisplayCopyDisplayMode(id)
             let hz = mode?.refreshRate ?? 0
@@ -1199,110 +1596,275 @@ final class Splitter: ObservableObject {
 }
 
 /// Keeps a "logical" cursor in physical space (what you see) and puts the real cursor on the
-/// matching virtual display while it is over a half.
-final class MouseRouter {
-    let halves: [Half]
-    let onPanic: () -> Void
-    var logical: CGPoint
-    var tap: CFMachPort?
+/// matching virtual display while it is over a half. The event tap runs on its own dedicated
+/// high-priority thread so main-thread work (UI, Accessibility) never stalls pointer movement.
+final class MouseRouter: @unchecked Sendable {
+    private struct PartSnapshot: Sendable {
+        let physical: CGRect
+        let virtualBounds: CGRect
+    }
+
+    private final class StartBox: @unchecked Sendable {
+        var ok = false
+    }
+
+    private let halves: [Half]
+    private let onPanic: @Sendable () -> Void
+    private let geometryLock = NSLock()
+    private var partSnapshots: [PartSnapshot]
+    private var cachedPhysicalRects: [CGRect]
+    private let stateLock = NSLock()
+    private var tap: CFMachPort?
+    private var tapRunLoop: CFRunLoop?
+    private var stopped = false
+    private var threadStarted = false
+    private var lastLogical: CGPoint
+    private let stopSem = DispatchSemaphore(value: 0)
+    /// Only touched on the dedicated tap thread after `start()`.
+    private var logical: CGPoint
     /// Events to ignore after a warp: macOS adds the jump to the next event's delta.
     private var skip = 0
-    private var cursorImage: (image: CGImage?, size: CGSize, hotSpot: CGPoint, at: Date) = (nil, .zero, .zero, .distantPast)
+    /// Coalesced cursor render handoff from the tap thread to MainActor.
+    private let cursorLock = NSLock()
+    private var pendingCursorPoint: CGPoint?
+    private var cursorScheduled = false
+    @MainActor private var cachedCursor: (cursor: NSCursor?, image: CGImage?, size: CGSize, hotSpot: CGPoint, at: Date) = (nil, nil, .zero, .zero, .distantPast)
 
-    init(halves: [Half], onPanic: @escaping () -> Void) {
+    init(halves: [Half], onPanic: @escaping @Sendable () -> Void) {
         self.halves = halves
         self.onPanic = onPanic
+        let parts = halves.map { PartSnapshot(physical: $0.physical, virtualBounds: $0.virtualBounds) }
+        let rects = Self.physicalRects()
+        partSnapshots = parts
+        cachedPhysicalRects = rects
         let now = CGEvent(source: nil)?.location ?? .zero
-        logical = now
+        var initial = now
         // If the cursor is on a virtual display, map it back to the visible place
-        if let h = halves.first(where: { $0.virtualBounds.contains(now) }) {
-            logical = Self.map(now, from: h.virtualBounds, to: h.physical)
-        } else if !Self.physicalRects().contains(where: { $0.contains(now) }) {
-            logical = CGPoint(x: CGDisplayBounds(CGMainDisplayID()).midX, y: CGDisplayBounds(CGMainDisplayID()).midY)
+        if let h = parts.first(where: { $0.virtualBounds.contains(now) }) {
+            initial = Self.map(now, from: h.virtualBounds, to: h.physical)
+        } else if !rects.contains(where: { $0.contains(now) }) {
+            initial = CGPoint(x: CGDisplayBounds(CGMainDisplayID()).midX, y: CGDisplayBounds(CGMainDisplayID()).midY)
         }
+        logical = initial
+        lastLogical = initial
     }
 
     static func physicalRects() -> [CGRect] { Splitter.physicalDisplays().map { CGDisplayBounds($0) } }
 
+    /// Refreshes cached display rectangles after a display reconfiguration.
+    @MainActor
+    func refreshGeometry() {
+        let parts = halves.map { PartSnapshot(physical: $0.physical, virtualBounds: $0.virtualBounds) }
+        let rects = Self.physicalRects()
+        geometryLock.lock()
+        partSnapshots = parts
+        cachedPhysicalRects = rects
+        geometryLock.unlock()
+    }
+
     func start() -> Bool {
-        let types: [CGEventType] = [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged, .keyDown]
-        let mask = types.reduce(CGEventMask(0)) { $0 | (1 << $1.rawValue) }
-        let me = Unmanaged.passUnretained(self).toOpaque()
-        tap = CGEvent.tapCreate(tap: .cghidEventTap, place: .headInsertEventTap, options: .defaultTap,
-                                eventsOfInterest: mask, callback: { _, type, event, ctx in
-            let r = Unmanaged<MouseRouter>.fromOpaque(ctx!).takeUnretainedValue()
-            switch type {
-            case .tapDisabledByTimeout, .tapDisabledByUserInput:
-                SplitsLog.warning(.mouse, "macOS paused the pointer tap (\(type == .tapDisabledByTimeout ? "timeout" : "user input")): turned back on")
-                if let t = r.tap { CGEvent.tapEnable(tap: t, enable: true) }
-            case .keyDown:
-                // ⌃⌥⌘J: emergency, undo everything
-                let f = event.flags
-                if event.getIntegerValueField(.keyboardEventKeycode) == 38,
-                   f.contains(.maskControl), f.contains(.maskAlternate), f.contains(.maskCommand) {
-                    r.onPanic()
-                    return nil
+        let startSem = DispatchSemaphore(value: 0)
+        let box = StartBox()
+        let thread = Thread { [self] in
+            let types: [CGEventType] = [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged, .keyDown]
+            let mask = types.reduce(CGEventMask(0)) { $0 | (1 << $1.rawValue) }
+            let me = Unmanaged.passUnretained(self).toOpaque()
+            guard let createdTap = CGEvent.tapCreate(tap: .cghidEventTap, place: .headInsertEventTap, options: .defaultTap,
+                                                     eventsOfInterest: mask, callback: { _, type, event, ctx in
+                let r = Unmanaged<MouseRouter>.fromOpaque(ctx!).takeUnretainedValue()
+                switch type {
+                case .tapDisabledByTimeout, .tapDisabledByUserInput:
+                    SplitsLog.warning(.mouse, "macOS paused the pointer tap (\(type == .tapDisabledByTimeout ? "timeout" : "user input")): turned back on")
+                    r.reenableTapIfActive()
+                case .keyDown:
+                    // ⌃⌥⌘J: emergency, undo everything
+                    let f = event.flags
+                    if event.getIntegerValueField(.keyboardEventKeycode) == 38,
+                       f.contains(.maskControl), f.contains(.maskAlternate), f.contains(.maskCommand) {
+                        r.onPanic()
+                        return nil
+                    }
+                default:
+                    r.route(event)
                 }
-            default:
-                r.route(event)
+                return Unmanaged.passUnretained(event)
+            }, userInfo: me) else {
+                box.ok = false
+                startSem.signal()
+                return
             }
-            return Unmanaged.passUnretained(event)
-        }, userInfo: me)
-        guard let tap else { return false }
-        let src = CFMachPortCreateRunLoopSource(nil, tap, 0)
-        CFRunLoopAddSource(CFRunLoopGetMain(), src, .commonModes)
-        CGEvent.tapEnable(tap: tap, enable: true)
-        // Without this macOS freezes the mouse for ~0.25 s after every warp
-        CGEventSource(stateID: .combinedSessionState)?.localEventsSuppressionInterval = 0
-        warp(target(for: logical))
-        return true
-    }
 
-    func stop() {
-        if let tap { CGEvent.tapEnable(tap: tap, enable: false); CFMachPortInvalidate(tap) }
-        tap = nil
-        for h in halves { h.showCursor(at: nil, image: nil, size: .zero, hotSpot: .zero) }
-        warp(logical)   // put the cursor back where it is visible
-    }
+            let rl = CFRunLoopGetCurrent()
+            let src = CFMachPortCreateRunLoopSource(nil, createdTap, 0)
+            CFRunLoopAddSource(rl, src, .commonModes)
+            CGEvent.tapEnable(tap: createdTap, enable: true)
+            // Without this macOS freezes the mouse for ~0.25 s after every warp
+            CGEventSource(stateID: .combinedSessionState)?.localEventsSuppressionInterval = 0
 
-    /// Draws the cursor on the half where the real cursor is (shape refreshed every 30 ms).
-    private func drawCursor(_ v: CGPoint) {
-        if Date().timeIntervalSince(cursorImage.at) > 0.03 {
-            let c = NSCursor.currentSystem ?? NSCursor.arrow
-            var r = CGRect(origin: .zero, size: c.image.size)
-            cursorImage = (c.image.cgImage(forProposedRect: &r, context: nil, hints: nil), c.image.size, c.hotSpot, Date())
+            stateLock.lock()
+            let alreadyStopped = stopped
+            if !alreadyStopped {
+                tap = createdTap
+                tapRunLoop = rl
+                threadStarted = true
+            }
+            stateLock.unlock()
+
+            if alreadyStopped {
+                CGEvent.tapEnable(tap: createdTap, enable: false)
+                CFMachPortInvalidate(createdTap)
+                if let src { CFRunLoopRemoveSource(rl, src, .commonModes) }
+                box.ok = false
+                startSem.signal()
+                return
+            }
+
+            warp(target(for: logical))
+            box.ok = true
+            startSem.signal()
+
+            CFRunLoopRun()
+
+            CGEvent.tapEnable(tap: createdTap, enable: false)
+            CFMachPortInvalidate(createdTap)
+            if let src { CFRunLoopRemoveSource(rl, src, .commonModes) }
+            stateLock.lock()
+            tap = nil
+            tapRunLoop = nil
+            stateLock.unlock()
+            stopSem.signal()
         }
-        for h in halves { h.showCursor(at: v, image: cursorImage.image, size: cursorImage.size, hotSpot: cursorImage.hotSpot) }
+        thread.name = "splits.mouse.router"
+        thread.qualityOfService = .userInteractive
+        thread.start()
+        _ = startSem.wait(timeout: .now() + .seconds(2))
+        return box.ok
+    }
+
+    private func reenableTapIfActive() {
+        stateLock.lock()
+        let activeTap = stopped ? nil : tap
+        stateLock.unlock()
+        if let activeTap { CGEvent.tapEnable(tap: activeTap, enable: true) }
+    }
+
+    @MainActor
+    func stop() {
+        stateLock.lock()
+        if stopped {
+            stateLock.unlock()
+            return
+        }
+        stopped = true
+        let activeTap = tap
+        let rl = tapRunLoop
+        let shouldWait = threadStarted
+        let finalLogical = lastLogical
+        stateLock.unlock()
+
+        if let activeTap {
+            CGEvent.tapEnable(tap: activeTap, enable: false)
+            CFMachPortInvalidate(activeTap)
+        }
+        if let rl { CFRunLoopStop(rl) }
+        if shouldWait { _ = stopSem.wait(timeout: .now() + .milliseconds(250)) }
+
+        cursorLock.lock()
+        pendingCursorPoint = nil
+        cursorLock.unlock()
+
+        for h in halves { h.showCursor(at: nil, image: nil, size: .zero, hotSpot: .zero) }
+        warp(finalLogical)   // put the cursor back where it is visible
+    }
+
+    private func scheduleCursorDraw(_ v: CGPoint) {
+        let shouldSchedule: Bool
+        cursorLock.lock()
+        pendingCursorPoint = v
+        shouldSchedule = !cursorScheduled
+        cursorScheduled = true
+        cursorLock.unlock()
+        if shouldSchedule {
+            DispatchQueue.main.async { [self] in
+                MainActor.assumeIsolated { self.flushCursorDraw() }
+            }
+        }
+    }
+
+    /// Draws the cursor on the half where the real cursor is (shape refreshed at most every 30 ms,
+    /// and converted to CGImage only when the cursor actually changes).
+    @MainActor
+    private func flushCursorDraw() {
+        cursorLock.lock()
+        let v = pendingCursorPoint
+        pendingCursorPoint = nil
+        cursorScheduled = false
+        cursorLock.unlock()
+        guard let v else { return }
+        stateLock.lock()
+        let isStopped = stopped
+        stateLock.unlock()
+        guard !isStopped else { return }
+
+        let now = Date()
+        if now.timeIntervalSince(cachedCursor.at) > 0.03 {
+            let c = NSCursor.currentSystem ?? NSCursor.arrow
+            let same = (c === cachedCursor.cursor)
+                || (c.image === cachedCursor.cursor?.image && c.hotSpot == cachedCursor.hotSpot && cachedCursor.image != nil)
+            if same {
+                cachedCursor.at = now
+            } else {
+                var r = CGRect(origin: .zero, size: c.image.size)
+                let cg = c.image.cgImage(forProposedRect: &r, context: nil, hints: nil)
+                cachedCursor = (c, cg, c.image.size, c.hotSpot, now)
+            }
+        }
+        for h in halves {
+            h.showCursor(at: v, image: cachedCursor.image, size: cachedCursor.size, hotSpot: cachedCursor.hotSpot)
+        }
+    }
+
+    private func snapshotGeometry() -> ([PartSnapshot], [CGRect]) {
+        geometryLock.lock()
+        let parts = partSnapshots
+        let rects = cachedPhysicalRects
+        geometryLock.unlock()
+        return (parts, rects)
     }
 
     /// Inside one region macOS moves the cursor by itself (native speed). Splits only warps when
     /// crossing: half <-> half, half <-> physical display, or to stop the cursor from entering a
     /// virtual display through the "back door" of the display arrangement.
     private func route(_ event: CGEvent) {
+        let (parts, rects) = snapshotGeometry()
         let p = event.location
         let d = CGPoint(x: event.getDoubleValueField(.mouseEventDeltaX), y: event.getDoubleValueField(.mouseEventDeltaY))
         // Back door: the real cursor reached a virtual display that is not where the visible cursor is
         // (e.g. pushed past the built-in display's edge into the parked displays during a skipped
         // event). Put it back where the user sees it.
-        if let h = halves.first(where: { $0.virtualBounds.contains(p) }),
+        if let h = parts.first(where: { $0.virtualBounds.contains(p) }),
            !h.physical.insetBy(dx: -2, dy: -2).contains(logical) {
-            let t = target(for: logical)
+            let t = target(for: logical, parts: parts)
             event.location = t
             warp(t)
             skip = 1
-            drawCursor(t)
+            scheduleCursorDraw(t)
             return
         }
-        if skip > 0 { skip -= 1; drawCursor(p); return }
+        if skip > 0 { skip -= 1; scheduleCursorDraw(p); return }
 
         let next = CGPoint(x: p.x + d.x, y: p.y + d.y)
         var warped = false
-        defer { drawCursor(warped ? event.location : next) }
-        let rects = Self.physicalRects()
-        let free = { (q: CGPoint) in rects.contains { $0.contains(q) } && !self.halves.contains { $0.physical.contains(q) } }
+        defer {
+            stateLock.lock()
+            lastLogical = logical
+            stateLock.unlock()
+            scheduleCursorDraw(warped ? event.location : next)
+        }
+        let free = { (q: CGPoint) in rects.contains { $0.contains(q) } && !parts.contains { $0.physical.contains(q) } }
         let wanted: CGPoint   // where the cursor wants to go, in physical space (what you see)
 
-        if let h = halves.first(where: { $0.virtualBounds.contains(p) }) {
+        if let h = parts.first(where: { $0.virtualBounds.contains(p) }) {
             if h.virtualBounds.contains(next) { logical = Self.map(next, from: h.virtualBounds, to: h.physical); return }
             wanted = Self.map(next, from: h.virtualBounds, to: h.physical)
         } else if free(p) {
@@ -1313,12 +1875,12 @@ final class MouseRouter {
         }
 
         let t: CGPoint
-        if let h = halves.first(where: { $0.physical.contains(wanted) }) {
+        if let h = parts.first(where: { $0.physical.contains(wanted) }) {
             t = Self.map(wanted, from: h.physical, to: h.virtualBounds); logical = wanted
         } else if free(wanted) {
             t = wanted; logical = wanted
         } else {
-            t = target(for: logical)   // outside every display: stay put
+            t = target(for: logical, parts: parts)   // outside every display: stay put
         }
         event.location = t
         warp(t)
@@ -1327,13 +1889,19 @@ final class MouseRouter {
     }
 
     private func target(for p: CGPoint) -> CGPoint {
-        guard let h = halves.first(where: { $0.physical.contains(p) }) else { return p }
+        let (parts, _) = snapshotGeometry()
+        return target(for: p, parts: parts)
+    }
+
+    private func target(for p: CGPoint, parts: [PartSnapshot]) -> CGPoint {
+        guard let h = parts.first(where: { $0.physical.contains(p) }) else { return p }
         return Self.map(p, from: h.physical, to: h.virtualBounds)
     }
 
     static func map(_ p: CGPoint, from a: CGRect, to b: CGRect) -> CGPoint {
-        CGPoint(x: b.minX + (p.x - a.minX) * b.width / a.width,
-                y: b.minY + (p.y - a.minY) * b.height / a.height)
+        guard a.width > 0, a.height > 0 else { return b.origin }
+        return CGPoint(x: b.minX + (p.x - a.minX) * b.width / a.width,
+                       y: b.minY + (p.y - a.minY) * b.height / a.height)
     }
 
     private func warp(_ p: CGPoint) {
@@ -1400,16 +1968,10 @@ enum WindowGeometry {
     }
 }
 
-/// Moves app windows between the physical monitor and its parts so split and join behave like
-/// drawing or erasing a line: every window keeps its place and size relative to the region it is
-/// in, maximised ones fill their new region, full-screen ones leave full screen and fill it.
-/// Only windows on each display's current Space are reachable through Accessibility: windows
-/// parked on other Spaces of a covered monitor stay there until that Space is shown.
-@MainActor
 /// Crash recovery: while split, Splits saves where every window would go on a join. If Splits dies
 /// while split, the next launch finds `wasActive` and puts the windows back.
 enum SplitSession {
-    struct Entry: Codable {
+    struct Entry: Codable, Sendable {
         let pid: pid_t
         let title: String
         let x, y, width, height: Double
@@ -1446,87 +2008,216 @@ enum SplitSession {
     }
 }
 
+/// Moves app windows between the physical monitor and its parts so split and join behave like
+/// drawing or erasing a line: every window keeps its place and size relative to the region it is
+/// in, maximised ones fill their new region, full-screen ones leave full screen and fill it.
+/// Cross-process Accessibility IPC runs on a dedicated serial background queue so hung apps never
+/// stall the main thread or pointer routing.
 enum WindowMover {
+    /// Precomputed region metrics captured on MainActor for background AX work.
+    struct MovePair: Sendable {
+        let from: CGRect
+        let to: CGRect
+        let fromVisible: CGRect
+        let toVisible: CGRect
+        let toScreenVisible: CGRect
+    }
+
+    /// Screen bounds captured on MainActor for crash recovery.
+    struct ScreenInfo: Sendable {
+        let frame: CGRect
+        let visibleFrame: CGRect
+    }
+
+    /// Thread-safe Sendable wrapper for an opaque AXUIElement IPC handle.
+    struct AXWindowRef: @unchecked Sendable {
+        let element: AXUIElement
+    }
+
     /// A window seen on a source region, with where it was and whether it should fill its target.
-    struct Snapshot {
-        let window: AXUIElement
+    struct Snapshot: Sendable {
+        let window: AXWindowRef
         let frame: CGRect
         let region: Int
         let source: CGRect
         let fill: Bool
     }
 
-    private static let roles: Set<String> = ["AXStandardWindow", "AXDialog", "AXSystemDialog", "AXFloatingWindow"]
-    /// Failed moves per window: after a few, the window is shrunk before moving it again.
-    private static var failures: [Int: Int] = [:]
-    private static let shrinkAfter = 2
-    /// Windows taken out of full screen by Splits: they fill their region once they are normal again.
-    private static var pendingFill: Set<Int> = []
-    /// When Splits last asked a window to leave full screen (so the sweeper does not repeat it).
-    private static var exitRequested: [Int: Date] = [:]
+    /// Result of a sweep: apps asked over Accessibility, windows moved and failed.
+    struct SweepResult: Sendable { var apps = 0, moved = 0, failed = 0 }
 
-    /// Windows Splits took out of full screen in a split or join (not the sweeper or ⌃⌥⌘J): they go
-    /// back to full screen once placed.
-    private static var wasFullScreen: [Int: AXUIElement] = [:]
-    /// The ones of `wasFullScreen` that have been placed in their destination.
-    private static var placedFullScreen: [Int: AXUIElement] = [:]
-    /// Size of windows before Splits shrank them to fit a part: joining gives it back.
-    private static var shrunk: [Int: CGSize] = [:]
+    private final class State: @unchecked Sendable {
+        let lock = NSLock()
+        /// Failed moves per window: after a few, the window is shrunk before moving it again.
+        var failures: [Int: Int] = [:]
+        /// Windows taken out of full screen by Splits: they fill their region once they are normal again.
+        var pendingFill: Set<Int> = []
+        /// When Splits last asked a window to leave full screen (so the sweeper does not repeat it).
+        var exitRequested: [Int: Date] = [:]
+        /// Windows Splits took out of full screen in a split or join (not the sweeper or ⌃⌥⌘J).
+        var wasFullScreen: [Int: AXWindowRef] = [:]
+        /// The ones of `wasFullScreen` that have been placed in their destination.
+        var placedFullScreen: [Int: AXWindowRef] = [:]
+        /// Size of windows before Splits shrank them to fit a part: joining gives it back.
+        var shrunk: [Int: CGSize] = [:]
+    }
+
+    private static let roles: Set<String> = ["AXStandardWindow", "AXDialog", "AXSystemDialog", "AXFloatingWindow"]
+    private static let shrinkAfter = 2
+    private static let state = State()
+    private static let axQueue = DispatchQueue(label: "splits.window.mover", qos: .userInitiated)
 
     static func reset() {
-        failures.removeAll(); pendingFill.removeAll(); exitRequested.removeAll()
-        wasFullScreen.removeAll(); placedFullScreen.removeAll(); shrunk.removeAll()
+        state.lock.lock()
+        state.failures.removeAll()
+        state.pendingFill.removeAll()
+        state.exitRequested.removeAll()
+        state.wasFullScreen.removeAll()
+        state.placedFullScreen.removeAll()
+        state.shrunk.removeAll()
+        state.lock.unlock()
     }
 
     /// Full-screen windows that are now placed, to put back into full screen (clears the list).
-    static func takeFullScreenToRestore() -> [AXUIElement] {
-        let list = Array(placedFullScreen.values)
-        for id in placedFullScreen.keys { wasFullScreen[id] = nil }
-        placedFullScreen.removeAll()
+    static func takeFullScreenToRestore() -> [AXWindowRef] {
+        state.lock.lock()
+        let list = Array(state.placedFullScreen.values)
+        for id in state.placedFullScreen.keys { state.wasFullScreen[id] = nil }
+        state.placedFullScreen.removeAll()
+        state.lock.unlock()
         return list
     }
 
-    /// Puts windows back into full screen (on the display they are on now).
-    static func enterFullScreen(_ list: [AXUIElement]) {
+    // MARK: MainActor AppKit snapshots
+
+    @MainActor
+    static func makePairs(_ raw: [(from: CGRect, to: CGRect)]) -> [MovePair] {
+        raw.map {
+            MovePair(from: $0.from, to: $0.to,
+                     fromVisible: visibleFrame($0.from),
+                     toVisible: visibleFrame($0.to),
+                     toScreenVisible: screenVisibleFrame($0.to))
+        }
+    }
+
+    @MainActor
+    static func candidatePIDs() -> [pid_t] {
+        let me = ProcessInfo.processInfo.processIdentifier
+        return NSWorkspace.shared.runningApplications.compactMap { app in
+            guard app.processIdentifier != me,
+                  app.activationPolicy == .regular || app.activationPolicy == .accessory else { return nil }
+            return app.processIdentifier
+        }
+    }
+
+    @MainActor
+    static func screenInfos() -> [ScreenInfo] {
+        NSScreen.screens.map { ScreenInfo(frame: cgRect($0.frame), visibleFrame: cgRect($0.visibleFrame)) }
+    }
+
+    /// The part of `rect` not taken by a menu bar or the Dock, in CG coordinates.
+    @MainActor
+    static func visibleFrame(_ rect: CGRect) -> CGRect {
+        let center = CGPoint(x: rect.midX, y: rect.midY)
+        guard let screen = NSScreen.screens.first(where: { cgRect($0.frame).contains(center) }) else { return rect }
+        let v = cgRect(screen.visibleFrame).intersection(rect)
+        return v.isNull || v.isEmpty ? rect : v
+    }
+
+    /// Visible area (no menu bar or Dock) of the whole screen holding the centre of `rect`.
+    @MainActor
+    static func screenVisibleFrame(_ rect: CGRect) -> CGRect {
+        let center = CGPoint(x: rect.midX, y: rect.midY)
+        guard let screen = NSScreen.screens.first(where: { cgRect($0.frame).contains(center) }) else { return rect }
+        return cgRect(screen.visibleFrame)
+    }
+
+    /// Splits' own titled windows (settings, permissions) follow the same rules.
+    @MainActor
+    static func moveOwn(_ pairs: [(from: CGRect, to: CGRect)]) {
+        let sources = pairs.map(\.from)
+        let others = otherDisplays(than: sources)
+        for w in NSApp.windows where w.isVisible && w.styleMask.contains(.titled) {
+            let cg = cgRect(w.frame)
+            guard let i = WindowGeometry.choose(cg, sources: sources, others: others) else { continue }
+            let t = WindowGeometry.target(for: cg, from: sources[i], to: pairs[i].to,
+                                          toVisible: visibleFrame(pairs[i].to), fill: false)
+            w.setFrame(cocoaRect(t), display: true)
+        }
+    }
+
+    // MARK: Async off-main flows
+
+    private static func onAXQueue<T: Sendable>(_ work: @escaping @Sendable () -> T) async -> T {
+        await withCheckedContinuation { cont in
+            axQueue.async { cont.resume(returning: work()) }
+        }
+    }
+
+    /// Puts windows back into full screen (on the display they are on now), off the main thread.
+    static func enterFullScreenAsync(_ list: [AXWindowRef]) async {
+        guard !list.isEmpty else { return }
+        await onAXQueue { enterFullScreenSync(list) }
+    }
+
+    private static func enterFullScreenSync(_ list: [AXWindowRef]) {
         guard !list.isEmpty else { return }
         var failed: [String] = []
-        for w in list {
-            let r = AXUIElementSetAttributeValue(w, "AXFullScreen" as CFString, kCFBooleanTrue)
-            if r != .success { failed.append("\(appName(w)) (AXError \(r.rawValue))") }
+        for ref in list {
+            let r = AXUIElementSetAttributeValue(ref.element, "AXFullScreen" as CFString, kCFBooleanTrue)
+            if r != .success { failed.append("\(appName(ref.element)) (AXError \(r.rawValue))") }
         }
         SplitsLog.info(.window, "Full screen restored for \(list.count - failed.count) of \(list.count) windows")
         if !failed.isEmpty { SplitsLog.warning(.window, "Could not put windows back into full screen", failed.joined(separator: ", ")) }
     }
 
-    // MARK: Flows
-
     /// Split or join: takes full-screen windows on the sources out of full screen (waiting for the
     /// animation), then moves every window from `pairs[i].from` to `pairs[i].to`.
-    /// `joining`: the destinations are the physical monitor, so windows shrunk on the split get
-    /// their size back.
-    static func moveAsync(_ pairs: [(from: CGRect, to: CGRect)], joining: Bool = false) async {
+    static func moveAsync(_ pairs: [MovePair], appPIDs: [pid_t], joining: Bool = false) async {
         guard !pairs.isEmpty else { return }
         let t0 = Date()
-        await leaveFullScreen(on: pairs.map(\.from))
-        let snaps = snapshot(pairs.map(\.from))
-        let r = apply(snaps, to: pairs.map(\.to), joining: joining)
-        moveOwn(pairs)
+        await leaveFullScreenAsync(on: pairs.map(\.from), appPIDs: appPIDs)
+        if Task.isCancelled { return }
+        let snaps = await snapshotAsync(pairs.map(\.from), sourceVisible: pairs.map(\.fromVisible), appPIDs: appPIDs)
+        if Task.isCancelled { return }
+        let r = await applyAsync(snaps, to: pairs.map(\.to), destVisible: pairs.map(\.toVisible),
+                                 destScreenVisible: pairs.map(\.toScreenVisible), joining: joining)
         SplitsLog.info(.window, "Windows \(joining ? "back to the monitor" : "moved"): \(r.moved) of \(snaps.count)",
                        "\(r.failed) failed, \(SplitsLog.ms(since: t0)) ms")
     }
 
-    /// Result of a sweep: apps asked over Accessibility, windows moved and failed.
-    struct SweepResult { var apps = 0, moved = 0, failed = 0 }
+    /// The 1 s sweep while split, executed off the main thread.
+    static func sweepAsync(_ pairs: [MovePair], appPIDs: [pid_t]) async -> SweepResult {
+        guard !pairs.isEmpty else { return SweepResult() }
+        return await onAXQueue {
+            let pids = pids(on: pairs.map(\.from))
+            guard !pids.isEmpty else { return SweepResult() }
+            let filtered = appPIDs.filter { pids.contains($0) }
+            guard !filtered.isEmpty else { return SweepResult() }
+            let r = moveSync(pairs, appPIDs: filtered, joining: false, timeout: 0.5)
+            return SweepResult(apps: filtered.count, moved: r.moved, failed: r.failed)
+        }
+    }
 
-    /// The 1 s sweep while split. Asking every app for its windows over Accessibility is slow and
-    /// runs on the main thread, so first a cheap window-server query finds the apps that actually
-    /// have a window on the covered monitor; usually none, and the sweep costs almost nothing.
+    /// Computes a new crash-recovery session off the main thread if the window layout changed.
+    static func computeSessionUpdateAsync(pairs: [MovePair], appPIDs: [pid_t], previousSignature: [String]) async -> (signature: [String], entries: [SplitSession.Entry])? {
+        guard !pairs.isEmpty else { return nil }
+        return await onAXQueue {
+            let regions = pairs.map(\.from)
+            let sig = cgSignature(on: regions)
+            guard sig != previousSignature else { return nil }
+            let activePids = pids(on: regions)
+            let filtered = appPIDs.filter { activePids.contains($0) }
+            let entries = sessionEntriesSync(pairs, appPIDs: filtered)
+            return (sig, entries)
+        }
+    }
+
+    /// Best-effort synchronous move for emergency stop / termination paths (short AX timeout).
     @discardableResult
-    static func sweep(_ pairs: [(from: CGRect, to: CGRect)]) -> SweepResult {
-        let pids = pids(on: pairs.map(\.from))
-        guard !pids.isEmpty else { return SweepResult() }
-        let r = move(pairs, only: pids)
-        return SweepResult(apps: pids.count, moved: r.moved, failed: r.failed)
+    static func moveEmergency(_ pairs: [MovePair], appPIDs: [pid_t], joining: Bool = false) -> (moved: Int, failed: Int) {
+        guard !pairs.isEmpty else { return (0, 0) }
+        return moveSync(pairs, appPIDs: appPIDs, joining: joining, timeout: 0.15)
     }
 
     /// Apps (other than Splits) with a normal window overlapping `regions`, from the window server
@@ -1556,131 +2247,164 @@ enum WindowMover {
         return out
     }
 
-    /// Best effort without waiting (emergency join, the 1 s sweeper): full-screen windows are asked
-    /// to leave full screen and are moved by a later pass; the rest move now.
-    /// `only`: restrict the Accessibility queries to these apps.
-    @discardableResult
-    static func move(_ pairs: [(from: CGRect, to: CGRect)], joining: Bool = false, only: Set<pid_t>? = nil) -> (moved: Int, failed: Int) {
-        guard !pairs.isEmpty else { return (0, 0) }
+    private static func moveSync(_ pairs: [MovePair], appPIDs: [pid_t], joining: Bool, timeout: Float) -> (moved: Int, failed: Int) {
         let sources = pairs.map(\.from)
         let others = otherDisplays(than: sources)
-        let found = windows(only: only)
-        for (w, frame, fullScreen) in found where fullScreen {
+        let found = windowsSync(appPIDs: appPIDs, timeout: timeout)
+        for (ref, frame, fullScreen) in found where fullScreen {
             guard WindowGeometry.choose(frame, sources: sources, others: others) != nil else { continue }
-            let id = key(w)
-            if let at = exitRequested[id], Date().timeIntervalSince(at) < 3 { continue }
-            AXUIElementSetAttributeValue(w, "AXFullScreen" as CFString, kCFBooleanFalse)
-            SplitsLog.info(.window, "\(appName(w)): full-screen window on the covered monitor asked to leave full screen")
-            exitRequested[id] = Date()
-            pendingFill.insert(id)
+            let id = key(ref.element)
+            state.lock.lock()
+            let recentlyRequested = state.exitRequested[id].map { Date().timeIntervalSince($0) < 3 } ?? false
+            if !recentlyRequested {
+                state.exitRequested[id] = Date()
+                state.pendingFill.insert(id)
+            }
+            state.lock.unlock()
+            if recentlyRequested { continue }
+            AXUIElementSetAttributeValue(ref.element, "AXFullScreen" as CFString, kCFBooleanFalse)
+            SplitsLog.info(.window, "\(appName(ref.element)): full-screen window on the covered monitor asked to leave full screen")
         }
-        let r = apply(snapshot(sources, from: found.filter { !$0.fullScreen }), to: pairs.map(\.to), joining: joining)
-        moveOwn(pairs)
-        return r
+        let snaps = snapshotSync(sources, sourceVisible: pairs.map(\.fromVisible), from: found.filter { !$0.fullScreen })
+        return applySync(snaps, to: pairs.map(\.to), destVisible: pairs.map(\.toVisible),
+                         destScreenVisible: pairs.map(\.toScreenVisible), joining: joining)
     }
 
     /// Takes the full-screen windows on `sources` out of full screen and waits (up to ~2.5 s) until
     /// they are normal windows with a settled frame.
-    static func leaveFullScreen(on sources: [CGRect]) async {
-        let others = otherDisplays(than: sources)
-        let full = windows().filter { $0.fullScreen && WindowGeometry.choose($0.frame, sources: sources, others: others) != nil }
+    static func leaveFullScreenAsync(on sources: [CGRect], appPIDs: [pid_t]) async {
+        let full: [AXWindowRef] = await onAXQueue {
+            let others = otherDisplays(than: sources)
+            let matches = windowsSync(appPIDs: appPIDs, timeout: 0.5)
+                .filter { $0.fullScreen && WindowGeometry.choose($0.frame, sources: sources, others: others) != nil }
+                .map(\.window)
+            guard !matches.isEmpty else { return [] }
+            SplitsLog.info(.window, "Taking \(matches.count) window\(matches.count == 1 ? "" : "s") out of full screen",
+                           matches.map { appName($0.element) }.joined(separator: ", "))
+            state.lock.lock()
+            for ref in matches {
+                let id = key(ref.element)
+                state.pendingFill.insert(id)
+                state.wasFullScreen[id] = ref
+            }
+            state.lock.unlock()
+            for ref in matches {
+                AXUIElementSetAttributeValue(ref.element, "AXFullScreen" as CFString, kCFBooleanFalse)
+            }
+            return matches
+        }
         guard !full.isEmpty else { return }
         let t0 = Date()
-        SplitsLog.info(.window, "Taking \(full.count) window\(full.count == 1 ? "" : "s") out of full screen",
-                       full.map { appName($0.window) }.joined(separator: ", "))
-        for (w, _, _) in full {
-            AXUIElementSetAttributeValue(w, "AXFullScreen" as CFString, kCFBooleanFalse)
-            pendingFill.insert(key(w))
-            wasFullScreen[key(w)] = w
-        }
         var last: [CGRect?] = full.map { _ in nil }
         for _ in 0..<10 {
             try? await Task.sleep(for: .milliseconds(250))
-            let now = full.map { frameOf($0.window) }
-            let normal = full.allSatisfy { (value($0.window, "AXFullScreen") as? Bool) != true }
-            if normal && zip(now, last).allSatisfy({ a, b in
+            if Task.isCancelled { return }
+            let check: (settled: Bool, frames: [CGRect?]) = await onAXQueue {
+                let now = full.map { frameOf($0.element) }
+                let normal = full.allSatisfy { (value($0.element, "AXFullScreen") as? Bool) != true }
+                return (normal, now)
+            }
+            if check.settled && zip(check.frames, last).allSatisfy({ a, b in
                 guard let a, let b else { return false }
                 return WindowGeometry.close(a, b, tolerance: 1)
             }) {
                 SplitsLog.debug(.window, "Full screen left and settled", "\(SplitsLog.ms(since: t0)) ms")
                 return
             }
-            last = now
+            last = check.frames
         }
-        let stuck = full.filter { (value($0.window, "AXFullScreen") as? Bool) == true }.map { appName($0.window) }
+        let stuck: [String] = await onAXQueue {
+            full.filter { (value($0.element, "AXFullScreen") as? Bool) == true }.map { appName($0.element) }
+        }
         SplitsLog.warning(.window, "Full-screen exit didn't settle in \(SplitsLog.ms(since: t0)) ms: moving anyway",
                           stuck.isEmpty ? "frames still changing" : "still full screen: " + stuck.joined(separator: ", "))
     }
 
     /// Every movable window whose frame mostly lies on one of `sources` (and not on another display).
-    static func snapshot(_ sources: [CGRect],
-                         from list: [(window: AXUIElement, frame: CGRect, fullScreen: Bool)]? = nil) -> [Snapshot] {
+    static func snapshotAsync(_ sources: [CGRect], sourceVisible: [CGRect], appPIDs: [pid_t]) async -> [Snapshot] {
+        await onAXQueue {
+            let found = windowsSync(appPIDs: appPIDs, timeout: 0.5)
+            return snapshotSync(sources, sourceVisible: sourceVisible, from: found)
+        }
+    }
+
+    private static func snapshotSync(_ sources: [CGRect], sourceVisible: [CGRect],
+                                     from list: [(window: AXWindowRef, frame: CGRect, fullScreen: Bool)]) -> [Snapshot] {
         let others = otherDisplays(than: sources)
-        let visible = sources.map(visibleFrame)
         var out: [Snapshot] = []
-        for (w, frame, fullScreen) in list ?? windows() where !fullScreen {
+        state.lock.lock()
+        let pending = state.pendingFill
+        state.lock.unlock()
+        for (ref, frame, fullScreen) in list where !fullScreen {
             guard let i = WindowGeometry.choose(frame, sources: sources, others: others) else { continue }
-            let fill = pendingFill.contains(key(w)) || WindowGeometry.isFilled(frame, visible: visible[i])
-            out.append(Snapshot(window: w, frame: frame, region: i, source: sources[i], fill: fill))
+            let vis = sourceVisible.indices.contains(i) ? sourceVisible[i] : sources[i]
+            let fill = pending.contains(key(ref.element)) || WindowGeometry.isFilled(frame, visible: vis)
+            out.append(Snapshot(window: ref, frame: frame, region: i, source: sources[i], fill: fill))
         }
         return out
     }
 
-    /// Places snapshotted windows on the matching destination regions.
+    /// Places snapshotted windows on the matching destination regions, off the main thread.
+    static func applyAsync(_ snaps: [Snapshot], to destinations: [CGRect], destVisible: [CGRect],
+                           destScreenVisible: [CGRect], joining: Bool = false) async -> (moved: Int, failed: Int) {
+        await onAXQueue {
+            applySync(snaps, to: destinations, destVisible: destVisible,
+                      destScreenVisible: destScreenVisible, joining: joining)
+        }
+    }
+
     @discardableResult
-    static func apply(_ snaps: [Snapshot], to destinations: [CGRect], joining: Bool = false) -> (moved: Int, failed: Int) {
-        let visible = destinations.map(visibleFrame)
+    private static func applySync(_ snaps: [Snapshot], to destinations: [CGRect], destVisible: [CGRect],
+                                  destScreenVisible: [CGRect], joining: Bool) -> (moved: Int, failed: Int) {
         var moved = 0, failedCount = 0
         for s in snaps where destinations.indices.contains(s.region) {
-            let id = key(s.window)
+            let id = key(s.window.element)
+            let vis = destVisible.indices.contains(s.region) ? destVisible[s.region] : destinations[s.region]
+            let screenVis = destScreenVisible.indices.contains(s.region) ? destScreenVisible[s.region] : vis
             var t = WindowGeometry.target(for: s.frame, from: s.source, to: destinations[s.region],
-                                          toVisible: visible[s.region], fill: s.fill)
-            if joining, !s.fill, let size = shrunk[id] {
-                t = WindowGeometry.grow(t, to: size, within: screenVisibleFrame(destinations[s.region]))
+                                          toVisible: vis, fill: s.fill)
+            state.lock.lock()
+            let prevShrunk = state.shrunk[id]
+            let prevFailures = state.failures[id] ?? 0
+            state.lock.unlock()
+
+            if joining, !s.fill, let size = prevShrunk {
+                t = WindowGeometry.grow(t, to: size, within: screenVis)
             }
-            if (failures[id] ?? 0) >= shrinkAfter {   // stubborn window: smaller, then try again
+            if prevFailures >= shrinkAfter {   // stubborn window: smaller, then try again
                 t.size = CGSize(width: (t.width * 0.8).rounded(), height: (t.height * 0.8).rounded())
-                if failures[id] == shrinkAfter {
-                    SplitsLog.warning(.window, "\(appName(s.window)): window refused \(shrinkAfter) moves, trying 80% of the size",
+                if prevFailures == shrinkAfter {
+                    SplitsLog.warning(.window, "\(appName(s.window.element)): window refused \(shrinkAfter) moves, trying 80% of the size",
                                       "to \(SplitsLog.r(t))")
                 }
             }
-            if place(s.window, from: s.frame, to: t, region: destinations[s.region]) {
+            if place(s.window.element, from: s.frame, to: t, region: destinations[s.region]) {
                 moved += 1
-                if (failures[id] ?? 0) > 0 { SplitsLog.info(.window, "\(appName(s.window)): window moved after \(failures[id] ?? 0) failed tries") }
-                failures[id] = nil
-                pendingFill.remove(id)
-                exitRequested[id] = nil
+                if prevFailures > 0 { SplitsLog.info(.window, "\(appName(s.window.element)): window moved after \(prevFailures) failed tries") }
+                state.lock.lock()
+                state.failures[id] = nil
+                state.pendingFill.remove(id)
+                state.exitRequested[id] = nil
                 if joining {
-                    shrunk[id] = nil
-                } else if !s.fill, shrunk[id] == nil, s.frame.width > t.width + 1 || s.frame.height > t.height + 1 {
-                    shrunk[id] = s.frame.size   // shrunk to fit the part: given back on join
+                    state.shrunk[id] = nil
+                } else if !s.fill, state.shrunk[id] == nil, s.frame.width > t.width + 1 || s.frame.height > t.height + 1 {
+                    state.shrunk[id] = s.frame.size   // shrunk to fit the part: given back on join
                 }
-                if let w = wasFullScreen[id] { placedFullScreen[id] = w }
+                if let ref = state.wasFullScreen[id] { state.placedFullScreen[id] = ref }
+                state.lock.unlock()
             } else {
                 failedCount += 1
-                failures[id, default: 0] += 1   // the sweeper retries
-                let n = failures[id] ?? 0
+                state.lock.lock()
+                let n = (state.failures[id] ?? 0) + 1
+                state.failures[id] = n   // the sweeper retries
+                state.lock.unlock()
                 if n == 1 || n == 10 || n % 100 == 0 {
-                    SplitsLog.warning(.window, "\(appName(s.window)): window didn't move (try \(n))",
-                                      "from \(SplitsLog.r(s.frame)) to \(SplitsLog.r(t)), now \(frameOf(s.window).map(SplitsLog.r) ?? "unreadable")")
+                    SplitsLog.warning(.window, "\(appName(s.window.element)): window didn't move (try \(n))",
+                                      "from \(SplitsLog.r(s.frame)) to \(SplitsLog.r(t)), now \(frameOf(s.window.element).map(SplitsLog.r) ?? "unreadable")")
                 }
             }
         }
         return (moved, failedCount)
-    }
-
-    /// Splits' own titled windows (settings, permissions) follow the same rules.
-    static func moveOwn(_ pairs: [(from: CGRect, to: CGRect)]) {
-        let sources = pairs.map(\.from)
-        let others = otherDisplays(than: sources)
-        for w in NSApp.windows where w.isVisible && w.styleMask.contains(.titled) {
-            let cg = cgRect(w.frame)
-            guard let i = WindowGeometry.choose(cg, sources: sources, others: others) else { continue }
-            let t = WindowGeometry.target(for: cg, from: sources[i], to: pairs[i].to,
-                                          toVisible: visibleFrame(pairs[i].to), fill: false)
-            w.setFrame(cocoaRect(t), display: true)
-        }
     }
 
     // MARK: Accessibility
@@ -1704,21 +2428,18 @@ enum WindowMover {
 
     /// Movable windows of other apps: standard windows and dialogs, not minimised, not the
     /// full-screen toolbar strips (AXUnknown).
-    private static func windows(only: Set<pid_t>? = nil) -> [(window: AXUIElement, frame: CGRect, fullScreen: Bool)] {
-        let me = ProcessInfo.processInfo.processIdentifier
-        var out: [(AXUIElement, CGRect, Bool)] = []
-        for app in NSWorkspace.shared.runningApplications
-        where app.processIdentifier != me && (app.activationPolicy == .regular || app.activationPolicy == .accessory)
-            && (only?.contains(app.processIdentifier) ?? true) {
-            let ax = AXUIElementCreateApplication(app.processIdentifier)
-            AXUIElementSetMessagingTimeout(ax, 0.5)   // a hung app must not freeze Splits
+    private static func windowsSync(appPIDs: [pid_t], timeout: Float) -> [(window: AXWindowRef, frame: CGRect, fullScreen: Bool)] {
+        var out: [(AXWindowRef, CGRect, Bool)] = []
+        for pid in appPIDs {
+            let ax = AXUIElementCreateApplication(pid)
+            AXUIElementSetMessagingTimeout(ax, timeout)   // a hung app must not freeze Splits
             guard let list = value(ax, kAXWindowsAttribute) as? [AXUIElement] else { continue }
             for w in list {
-                AXUIElementSetMessagingTimeout(w, 0.5)
+                AXUIElementSetMessagingTimeout(w, timeout)
                 guard let sub = value(w, kAXSubroleAttribute) as? String, roles.contains(sub) else { continue }
                 if (value(w, kAXMinimizedAttribute) as? Bool) == true { continue }   // caught when restored
                 guard let frame = frameOf(w), frame.width > 0, frame.height > 0 else { continue }
-                out.append((w, frame, (value(w, "AXFullScreen") as? Bool) == true))
+                out.append((AXWindowRef(element: w), frame, (value(w, "AXFullScreen") as? Bool) == true))
             }
         }
         return out
@@ -1734,66 +2455,56 @@ enum WindowMover {
             .filter { d in !sources.contains { !$0.intersection(d).isNull && WindowGeometry.area($0.intersection(d)) > 0 } }
     }
 
-    /// The part of `rect` not taken by a menu bar or the Dock, in CG coordinates.
-    static func visibleFrame(_ rect: CGRect) -> CGRect {
-        let center = CGPoint(x: rect.midX, y: rect.midY)
-        guard let screen = NSScreen.screens.first(where: { cgRect($0.frame).contains(center) }) else { return rect }
-        let v = cgRect(screen.visibleFrame).intersection(rect)
-        return v.isNull || v.isEmpty ? rect : v
-    }
-
-    /// Visible area (no menu bar or Dock) of the whole screen holding the centre of `rect`.
-    static func screenVisibleFrame(_ rect: CGRect) -> CGRect {
-        let center = CGPoint(x: rect.midX, y: rect.midY)
-        guard let screen = NSScreen.screens.first(where: { cgRect($0.frame).contains(center) }) else { return rect }
-        return cgRect(screen.visibleFrame)
-    }
-
     // MARK: Crash recovery
 
     /// Where each window on the parts would land on its physical monitor if Splits joined now.
-    static func sessionEntries(_ pairs: [(from: CGRect, to: CGRect)], only: Set<pid_t>? = nil) -> [SplitSession.Entry] {
-        let visible = pairs.map { visibleFrame($0.to) }
-        return snapshot(pairs.map(\.from), from: windows(only: only)).compactMap { s in
-            var t = WindowGeometry.target(for: s.frame, from: s.source, to: pairs[s.region].to,
-                                          toVisible: visible[s.region], fill: s.fill)
-            if !s.fill, let size = shrunk[key(s.window)] {
-                t = WindowGeometry.grow(t, to: size, within: screenVisibleFrame(pairs[s.region].to))
+    private static func sessionEntriesSync(_ pairs: [MovePair], appPIDs: [pid_t]) -> [SplitSession.Entry] {
+        let found = windowsSync(appPIDs: appPIDs, timeout: 0.5)
+        let snaps = snapshotSync(pairs.map(\.from), sourceVisible: pairs.map(\.fromVisible), from: found)
+        state.lock.lock()
+        let shrunkCopy = state.shrunk
+        state.lock.unlock()
+        return snaps.compactMap { s in
+            let p = pairs[s.region]
+            var t = WindowGeometry.target(for: s.frame, from: s.source, to: p.to,
+                                          toVisible: p.toVisible, fill: s.fill)
+            if !s.fill, let size = shrunkCopy[key(s.window.element)] {
+                t = WindowGeometry.grow(t, to: size, within: p.toScreenVisible)
             }
             var pid: pid_t = 0
-            guard AXUIElementGetPid(s.window, &pid) == .success else { return nil }
-            return SplitSession.Entry(pid: pid, title: value(s.window, kAXTitleAttribute) as? String ?? "", frame: t)
+            guard AXUIElementGetPid(s.window.element, &pid) == .success else { return nil }
+            return SplitSession.Entry(pid: pid, title: value(s.window.element, kAXTitleAttribute) as? String ?? "", frame: t)
         }
     }
 
-    /// After a crash: puts windows back where the saved session says, best effort. A window is
-    /// found by app and title; an app with a single saved window and a single window matches too.
-    static func recover(_ entries: [SplitSession.Entry]) {
+    /// After a crash: puts windows back where the saved session says, best effort, off main.
+    static func recoverAsync(_ entries: [SplitSession.Entry], screens: [ScreenInfo], appPIDs: [pid_t]) async {
         guard !entries.isEmpty else { return }
-        var restored = 0, offScreen = 0, unmatched = 0
-        defer {
-            SplitsLog.info(.session, "Crash recovery: \(restored) of \(entries.count) windows put back",
-                           "\(offScreen) on a display that's gone, \(unmatched) not found")
-        }
-        let all = windows().filter { !$0.fullScreen }
-        var byPid: [pid_t: [(window: AXUIElement, frame: CGRect, title: String)]] = [:]
-        for (w, frame, _) in all {
-            var pid: pid_t = 0
-            guard AXUIElementGetPid(w, &pid) == .success else { continue }
-            byPid[pid, default: []].append((w, frame, value(w, kAXTitleAttribute) as? String ?? ""))
-        }
-        let savedPerPid = Dictionary(grouping: entries, by: \.pid)
-        for e in entries {
-            // Only onto a display that exists now (the monitor may be unplugged)
-            let center = CGPoint(x: e.frame.midX, y: e.frame.midY)
-            guard NSScreen.screens.contains(where: { cgRect($0.frame).contains(center) }) else { offScreen += 1; continue }
-            let candidates = byPid[e.pid] ?? []
-            let match = candidates.first { $0.title == e.title }
-                ?? (candidates.count == 1 && savedPerPid[e.pid]?.count == 1 ? candidates.first : nil)
-            guard let m = match else { unmatched += 1; continue }
-            let vis = screenVisibleFrame(e.frame)
-            let t = WindowGeometry.grow(CGRect(origin: e.frame.origin, size: .zero), to: e.frame.size, within: vis)
-            if place(m.window, from: m.frame, to: t, region: vis) { restored += 1 }
+        await onAXQueue {
+            var restored = 0, offScreen = 0, unmatched = 0
+            defer {
+                SplitsLog.info(.session, "Crash recovery: \(restored) of \(entries.count) windows put back",
+                               "\(offScreen) on a display that's gone, \(unmatched) not found")
+            }
+            let all = windowsSync(appPIDs: appPIDs, timeout: 0.5).filter { !$0.fullScreen }
+            var byPid: [pid_t: [(window: AXUIElement, frame: CGRect, title: String)]] = [:]
+            for (ref, frame, _) in all {
+                var pid: pid_t = 0
+                guard AXUIElementGetPid(ref.element, &pid) == .success else { continue }
+                byPid[pid, default: []].append((ref.element, frame, value(ref.element, kAXTitleAttribute) as? String ?? ""))
+            }
+            let savedPerPid = Dictionary(grouping: entries, by: \.pid)
+            for e in entries {
+                let center = CGPoint(x: e.frame.midX, y: e.frame.midY)
+                guard let screen = screens.first(where: { $0.frame.contains(center) }) else { offScreen += 1; continue }
+                let candidates = byPid[e.pid] ?? []
+                let match = candidates.first { $0.title == e.title }
+                    ?? (candidates.count == 1 && savedPerPid[e.pid]?.count == 1 ? candidates.first : nil)
+                guard let m = match else { unmatched += 1; continue }
+                let vis = screen.visibleFrame
+                let t = WindowGeometry.grow(CGRect(origin: e.frame.origin, size: .zero), to: e.frame.size, within: vis)
+                if place(m.window, from: m.frame, to: t, region: vis) { restored += 1 }
+            }
         }
     }
 
@@ -1840,7 +2551,8 @@ enum Permissions {
     /// Official prompts: they register Splits in the list in System Settings.
     static func requestAccessibility() {
         SplitsLog.info(.permissions, "Asking for Accessibility", "currently \(accessibility ? "granted" : "missing")")
-        let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+        // Uses the documented key string directly because HIServices declares kAXTrustedCheckOptionPrompt without `const`.
+        let opts = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
         _ = AXIsProcessTrustedWithOptions(opts)
         openSettings("Privacy_Accessibility")
     }
@@ -1933,7 +2645,7 @@ struct OnboardingView: View {
         let path = Bundle.main.bundlePath
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/sh")
-        p.arguments = ["-c", "sleep 1; open \"\(path)\""]
+        p.arguments = ["-c", "sleep 1; open \"$1\"", "--", path]
         try? p.run()
         NSApp.terminate(nil)
     }

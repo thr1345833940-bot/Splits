@@ -1,0 +1,703 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="light dark" />
+  <title>Splits — One monitor, several macOS screens</title>
+  <link rel="icon" type="image/png" href="media/icon.png" />
+  <style>
+    :root {
+      color-scheme: light dark;
+
+      --bg-light: #f5f5f7;
+      --bg-dark: #000000;
+      --surface-light: #ffffff;
+      --surface-dark: #0a0a0a;
+      --card-light: #fafafa;
+      --card-dark: #111111;
+      --border-light: #dcdce0;
+      --border-dark: #1f1f22;
+      --border-strong-light: #bdbdc4;
+      --border-strong-dark: #2e2e33;
+      --text-light: #1d1d1f;
+      --text-dark: #ffffff;
+      --muted-light: #6e6e73;
+      --muted-dark: #8e8e93;
+      --action-bg-light: #1d1d1f;
+      --action-bg-dark: #ffffff;
+      --action-fg-light: #ffffff;
+      --action-fg-dark: #000000;
+      --code-bg-light: #ececf0;
+      --code-bg-dark: #141416;
+
+      --bg: var(--bg-light);
+      --surface: var(--surface-light);
+      --card: var(--card-light);
+      --border: var(--border-light);
+      --border-strong: var(--border-strong-light);
+      --text: var(--text-light);
+      --muted: var(--muted-light);
+      --action-bg: var(--action-bg-light);
+      --action-fg: var(--action-fg-light);
+      --code-bg: var(--code-bg-light);
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: var(--bg-dark);
+        --surface: var(--surface-dark);
+        --card: var(--card-dark);
+        --border: var(--border-dark);
+        --border-strong: var(--border-strong-dark);
+        --text: var(--text-dark);
+        --muted: var(--muted-dark);
+        --action-bg: var(--action-bg-dark);
+        --action-fg: var(--action-fg-dark);
+        --code-bg: var(--code-bg-dark);
+      }
+    }
+
+    @supports (color: light-dark(white, black)) {
+      :root {
+        --bg: light-dark(var(--bg-light), var(--bg-dark));
+        --surface: light-dark(var(--surface-light), var(--surface-dark));
+        --card: light-dark(var(--card-light), var(--card-dark));
+        --border: light-dark(var(--border-light), var(--border-dark));
+        --border-strong: light-dark(var(--border-strong-light), var(--border-strong-dark));
+        --text: light-dark(var(--text-light), var(--text-dark));
+        --muted: light-dark(var(--muted-light), var(--muted-dark));
+        --action-bg: light-dark(var(--action-bg-light), var(--action-bg-dark));
+        --action-fg: light-dark(var(--action-fg-light), var(--action-fg-dark));
+        --code-bg: light-dark(var(--code-bg-light), var(--code-bg-dark));
+      }
+    }
+
+    * { box-sizing: border-box; }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "PingFang TC", "Hiragino Sans", "Segoe UI", sans-serif;
+      line-height: 1.6;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    a { color: inherit; }
+
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 10;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .topbar-inner {
+      max-width: 1040px;
+      margin: 0 auto;
+      padding: 12px 24px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      text-decoration: none;
+      font-weight: 700;
+      letter-spacing: 0.12em;
+      font-size: 13px;
+    }
+
+    .brand img {
+      width: 24px;
+      height: 24px;
+      border-radius: 6px;
+    }
+
+    .lang-bar {
+      display: inline-flex;
+      gap: 4px;
+      padding: 3px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      flex-wrap: wrap;
+    }
+
+    .lang-btn {
+      appearance: none;
+      border: 0;
+      background: transparent;
+      color: var(--muted);
+      font: inherit;
+      font-size: 12.5px;
+      font-weight: 500;
+      padding: 5px 10px;
+      border-radius: 7px;
+      cursor: pointer;
+    }
+
+    .lang-btn:hover { color: var(--text); }
+
+    .lang-btn[aria-pressed="true"] {
+      background: var(--action-bg);
+      color: var(--action-fg);
+    }
+
+    main {
+      max-width: 1040px;
+      margin: 0 auto;
+      padding: 56px 24px 80px;
+    }
+
+    .hero {
+      text-align: center;
+      max-width: 760px;
+      margin: 0 auto 56px;
+    }
+
+    .hero-icon {
+      width: 88px;
+      height: 88px;
+      border-radius: 20px;
+      margin-bottom: 20px;
+    }
+
+    h1 {
+      margin: 0 0 14px;
+      font-size: clamp(32px, 5vw, 48px);
+      line-height: 1.12;
+      letter-spacing: -0.03em;
+    }
+
+    .subtitle {
+      margin: 0 auto 28px;
+      color: var(--muted);
+      font-size: 17px;
+      max-width: 640px;
+    }
+
+    .cta-row {
+      display: flex;
+      justify-content: center;
+      gap: 12px;
+      flex-wrap: wrap;
+      margin-bottom: 28px;
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      padding: 11px 20px;
+      border-radius: 10px;
+      font-size: 14px;
+      font-weight: 600;
+      text-decoration: none;
+      border: 1px solid transparent;
+    }
+
+    .btn-primary {
+      background: var(--action-bg);
+      color: var(--action-fg);
+    }
+
+    .btn-primary:hover { opacity: 0.86; }
+
+    .btn-ghost {
+      border-color: var(--border-strong);
+      color: var(--text);
+    }
+
+    .btn-ghost:hover { background: var(--card); }
+
+    .badges {
+      display: flex;
+      justify-content: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-bottom: 36px;
+    }
+
+    .badge {
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--muted);
+      border: 1px solid var(--border-strong);
+      border-radius: 6px;
+      padding: 4px 8px;
+    }
+
+    .hero-shot img {
+      width: 100%;
+      max-width: 780px;
+      border-radius: 16px;
+      border: 1px solid var(--border);
+      display: block;
+      margin: 0 auto;
+    }
+
+    section {
+      margin-top: 64px;
+    }
+
+    .section-label {
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+      color: var(--muted);
+      margin: 0 0 8px;
+    }
+
+    h2 {
+      margin: 0 0 24px;
+      font-size: 26px;
+      letter-spacing: -0.02em;
+    }
+
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+      gap: 16px;
+    }
+
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 24px;
+    }
+
+    .card h3 {
+      margin: 0 0 8px;
+      font-size: 16px;
+      letter-spacing: -0.01em;
+    }
+
+    .card p {
+      margin: 0;
+      color: var(--muted);
+      font-size: 14px;
+    }
+
+    pre {
+      margin: 12px 0 0;
+      padding: 16px;
+      background: var(--code-bg);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      overflow-x: auto;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 13px;
+      line-height: 1.55;
+    }
+
+    .steps {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 16px;
+    }
+
+    .step-num {
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--muted);
+      letter-spacing: 0.1em;
+      margin-bottom: 6px;
+    }
+
+    footer {
+      max-width: 1040px;
+      margin: 0 auto;
+      padding: 28px 24px 48px;
+      border-top: 1px solid var(--border);
+      color: var(--muted);
+      font-size: 13px;
+      display: flex;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+
+    .footer-links {
+      display: flex;
+      gap: 14px;
+      flex-wrap: wrap;
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      * { transition: none !important; animation: none !important; }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="#">
+        <img src="media/icon.png" alt="Splits" />
+        <span>SPLITS</span>
+      </a>
+      <nav class="lang-bar" aria-label="Language">
+        <button class="lang-btn" data-lang="en" aria-pressed="false">English</button>
+        <button class="lang-btn" data-lang="zh-Hans" aria-pressed="false">简体中文</button>
+        <button class="lang-btn" data-lang="zh-Hant" aria-pressed="false">繁體中文</button>
+        <button class="lang-btn" data-lang="ja" aria-pressed="false">日本語</button>
+        <button class="lang-btn" data-lang="pt" aria-pressed="false">Português</button>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <div class="hero">
+      <img class="hero-icon" src="media/icon.png" alt="Splits app icon" />
+      <h1 data-i18n="heroTitle">One monitor, several screens.</h1>
+      <p class="subtitle" data-i18n="heroSubtitle">
+        Turn an ultrawide external monitor into 2 to 4 independent macOS screens over a single cable—with its own menu bar, full-screen Space, divider lines, wallpapers, and high refresh rates.
+      </p>
+      <div class="cta-row">
+        <a class="btn btn-primary" href="https://github.com/thr1345833940-bot/Splits" data-i18n="ctaGithub">View on GitHub</a>
+        <a class="btn btn-ghost" id="readme-link" href="https://github.com/thr1345833940-bot/Splits#readme" data-i18n="ctaDocs">Read Documentation</a>
+      </div>
+      <div class="badges">
+        <span class="badge">Swift 6 Strict</span>
+        <span class="badge">macOS 14+</span>
+        <span class="badge">Zero Network</span>
+        <span class="badge">MIT License</span>
+      </div>
+      <div class="hero-shot">
+        <picture>
+          <source media="(prefers-color-scheme: dark)" srcset="media/hero-dark.png" />
+          <source media="(prefers-color-scheme: light)" srcset="media/hero-light.png" />
+          <img src="media/hero-dark.png" alt="Splits Settings UI" />
+        </picture>
+      </div>
+    </div>
+
+    <section>
+      <p class="section-label" data-i18n="secFeaturesLabel">Highlights</p>
+      <h2 data-i18n="secFeaturesTitle">Built for daily ultrawide work</h2>
+      <div class="grid">
+        <article class="card">
+          <h3 data-i18n="f1Title">Real screens, 2–4 parts</h3>
+          <p data-i18n="f1Body">Each split part is a real virtual display with its own menu bar, full-screen Space, and Mission Control. Side by side or stacked, with snap-to-grid dividers.</p>
+        </article>
+        <article class="card">
+          <h3 data-i18n="f2Title">Draft &amp; Apply workflow</h3>
+          <p data-i18n="f2Body">Drag dividers and tweak layouts, refresh rate, divider lines, or wallpapers freely—nothing re-splits until you click Apply.</p>
+        </article>
+        <article class="card">
+          <h3 data-i18n="f3Title">Custom split divider line</h3>
+          <p data-i18n="f3Body">Render crisp 1–12 px seam lines with adjustable opacity (5%–100%) and Light/Dark tone. Updates live without re-splitting and stays below your cursor.</p>
+        </article>
+        <article class="card">
+          <h3 data-i18n="f4Title">Span &amp; per-screen wallpapers</h3>
+          <p data-i18n="f4Body">Crop one ultrawide image seamlessly across all split screens, or assign separate wallpapers to each screen with durable local caching.</p>
+        </article>
+        <article class="card">
+          <h3 data-i18n="f5Title">Non-blocking architecture</h3>
+          <p data-i18n="f5Body">Dedicated high-priority pointer routing thread, background Accessibility queue, single-slot frame coalescing, and instant ⌃⌥⌘J cancellation.</p>
+        </article>
+        <article class="card">
+          <h3 data-i18n="f6Title">High refresh &amp; OLED ready</h3>
+          <p data-i18n="f6Body">Supports native high refresh rates (tested at 165 Hz on AW3423DWF) plus 120 / 100 / 60 / 30 Hz caps and configurable disconnect grace periods.</p>
+        </article>
+      </div>
+    </section>
+
+    <section>
+      <p class="section-label" data-i18n="secInstallLabel">Quick Start</p>
+      <h2 data-i18n="secInstallTitle">Build from source in one minute</h2>
+      <div class="card">
+        <p data-i18n="installIntro">Requires macOS 14+ and Xcode. Grant Accessibility and Screen Recording permissions on first launch, then reopen Splits.</p>
+        <pre><code>git clone https://github.com/thr1345833940-bot/Splits.git
+cd Splits
+./build.sh --install</code></pre>
+      </div>
+    </section>
+
+    <section>
+      <p class="section-label" data-i18n="secHowLabel">Architecture</p>
+      <h2 data-i18n="secHowTitle">How Splits works</h2>
+      <div class="steps">
+        <div class="card">
+          <div class="step-num">01</div>
+          <h3 data-i18n="h1Title">Virtual Displays</h3>
+          <p data-i18n="h1Body">Creates independent virtual displays via CGVirtualDisplay matching each part's dimensions and refresh rate.</p>
+        </div>
+        <div class="card">
+          <div class="step-num">02</div>
+          <h3 data-i18n="h2Title">Live ScreenCaptureKit</h3>
+          <p data-i18n="h2Body">Streams each virtual display into a borderless window over the matching region of your physical monitor.</p>
+        </div>
+        <div class="card">
+          <div class="step-num">03</div>
+          <h3 data-i18n="h3Title">Dedicated Pointer Routing</h3>
+          <p data-i18n="h3Body">A dedicated CGEvent tap thread moves your cursor at native speed inside each part and warps smoothly across seams.</p>
+        </div>
+        <div class="card">
+          <div class="step-num">04</div>
+          <h3 data-i18n="h4Title">Layout-Preserving Moves</h3>
+          <p data-i18n="h4Body">Accessibility moves windows between the physical monitor and split parts while preserving full-screen apps and crash recovery.</p>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div data-i18n="footerCredits">MIT License · Built on YassineBenZriouil/Splits &amp; eduardoworrel/telas · Zero network code</div>
+    <div class="footer-links">
+      <a href="https://github.com/thr1345833940-bot/Splits">GitHub</a>
+      <a href="https://github.com/thr1345833940-bot/Splits/blob/main/README.md">EN</a>
+      <a href="https://github.com/thr1345833940-bot/Splits/blob/main/docs/README.zh-Hans.md">简体中文</a>
+      <a href="https://github.com/thr1345833940-bot/Splits/blob/main/docs/README.zh-Hant.md">繁體中文</a>
+      <a href="https://github.com/thr1345833940-bot/Splits/blob/main/docs/README.ja.md">日本語</a>
+      <a href="https://github.com/thr1345833940-bot/Splits/blob/main/docs/README.pt.md">PT</a>
+    </div>
+  </footer>
+
+  <script>
+    const COPY = {
+      en: {
+        title: "Splits — One monitor, several macOS screens",
+        readme: "https://github.com/thr1345833940-bot/Splits/blob/main/README.md",
+        heroTitle: "One monitor, several screens.",
+        heroSubtitle: "Turn an ultrawide external monitor into 2 to 4 independent macOS screens over a single cable—with independent menu bars, full-screen Spaces, custom divider lines, wallpapers, and high refresh rates.",
+        ctaGithub: "View on GitHub",
+        ctaDocs: "Read Documentation",
+        secFeaturesLabel: "Highlights",
+        secFeaturesTitle: "Built for daily ultrawide work",
+        f1Title: "Real screens, 2–4 parts",
+        f1Body: "Each split part is a real virtual display with its own menu bar, full-screen Space, and Mission Control. Side by side or stacked, with snap-to-grid dividers.",
+        f2Title: "Draft & Apply workflow",
+        f2Body: "Drag dividers and tweak layouts, refresh rate, divider lines, or wallpapers freely—nothing re-splits until you click Apply.",
+        f3Title: "Custom split divider line",
+        f3Body: "Render crisp 1–12 px seam lines with adjustable opacity (5%–100%) and Light/Dark tone. Updates live without re-splitting and stays below your cursor.",
+        f4Title: "Span & per-screen wallpapers",
+        f4Body: "Crop one ultrawide image seamlessly across all split screens, or assign separate wallpapers to each screen with durable local caching.",
+        f5Title: "Non-blocking architecture",
+        f5Body: "Dedicated high-priority pointer routing thread, background Accessibility queue, single-slot frame coalescing, and instant ⌃⌥⌘J cancellation.",
+        f6Title: "High refresh & OLED ready",
+        f6Body: "Supports native high refresh rates (tested at 165 Hz on AW3423DWF) plus 120 / 100 / 60 / 30 Hz caps and configurable disconnect grace periods.",
+        secInstallLabel: "Quick Start",
+        secInstallTitle: "Build from source in one minute",
+        installIntro: "Requires macOS 14+ and Xcode. Grant Accessibility and Screen Recording permissions on first launch, then reopen Splits.",
+        secHowLabel: "Architecture",
+        secHowTitle: "How Splits works",
+        h1Title: "Virtual Displays",
+        h1Body: "Creates independent virtual displays via CGVirtualDisplay matching each part's dimensions and refresh rate.",
+        h2Title: "Live ScreenCaptureKit",
+        h2Body: "Streams each virtual display into a borderless window over the matching region of your physical monitor.",
+        h3Title: "Dedicated Pointer Routing",
+        h3Body: "A dedicated CGEvent tap thread moves your cursor at native speed inside each part and warps smoothly across seams.",
+        h4Title: "Layout-Preserving Moves",
+        h4Body: "Accessibility moves windows between the physical monitor and split parts while preserving full-screen apps and crash recovery.",
+        footerCredits: "MIT License · Built on YassineBenZriouil/Splits & eduardoworrel/telas · Zero network code"
+      },
+      "zh-Hans": {
+        title: "Splits — 一台带鱼屏，拆成多块独立 macOS 屏幕",
+        readme: "https://github.com/thr1345833940-bot/Splits/blob/main/docs/README.zh-Hans.md",
+        heroTitle: "一台带鱼屏，多块独立屏幕。",
+        heroSubtitle: "单根视频线即可将外接超宽显示器拆分为 2 至 4 块真正独立的 macOS 屏幕：各自拥有菜单栏、独立全屏空间、可调分割线、横跨/独立壁纸与高刷新率支持。",
+        ctaGithub: "前往 GitHub",
+        ctaDocs: "查看简体中文文档",
+        secFeaturesLabel: "核心亮点",
+        secFeaturesTitle: "为日常带鱼屏高强度办公打造",
+        f1Title: "真正的 2–4 块独立屏",
+        f1Body: "每块区域都是系统认可的独立虚拟显示器，拥有独立菜单栏、全屏空间与 Mission Control，支持左右并排或上下堆叠。",
+        f2Title: "草稿预览 + 确认应用",
+        f2Body: "拖动分割线、修改分屏数、画质、分割线或壁纸时不会反复触发重排，调整完成后点击“确认应用”一次性生效。",
+        f3Title: "自定义分屏分割线",
+        f3Body: "在接缝处绘制 1–12 px 锐利分割线，可调 5%–100% 透明度与浅/深色调；实时生效不闪屏，且始终位于光标下方。",
+        f4Title: "横跨与独立壁纸",
+        f4Body: "支持单张大图按比例无缝裁切横跨各屏，或为每块分屏单独指定壁纸，自动持久化缓存不怕原图移动。",
+        f5Title: "无阻塞并发架构",
+        f5Body: "独立高优先级指针路由线程、后台 Accessibility 队列、单槽最新帧合并，按 ⌃⌥⌘J 可随时立即中断合并。",
+        f6Title: "高刷与 OLED 屏适配",
+        f6Body: "支持显示器原生高刷（AW3423DWF 实测 165 Hz）及 120 / 100 / 60 / 30 Hz 档位，提供可调断连宽限时长适配 OLED 像素刷新。",
+        secInstallLabel: "快速上手",
+        secInstallTitle: "一分钟从源码构建安装",
+        installIntro: "需要 macOS 14+ 与 Xcode。首次启动按引导授予「辅助功能」与「录屏与系统录音」权限并重新打开即可。",
+        secHowLabel: "技术原理",
+        secHowTitle: "Splits 如何实现软件 PbP",
+        h1Title: "创建虚拟显示器",
+        h1Body: "通过私有 CGVirtualDisplay API 按分屏比例与目标刷新率创建独立的系统虚拟屏幕。",
+        h2Title: "ScreenCaptureKit 实时投屏",
+        h2Body: "将每块虚拟屏的画面低延迟投射到覆盖物理显示器对应区域的无边框窗口，并叠加分割线图层。",
+        h3Title: "独立线程指针路由",
+        h3Body: "专用 CGEvent Tap 线程在区域内保持原生指针速度，跨边界时无缝映射到对应虚拟屏幕。",
+        h4Title: "保布局窗口整理",
+        h4Body: "后台 Accessibility 队列负责窗口归位、全屏应用退出与恢复以及异常退出后的崩溃恢复。",
+        footerCredits: "MIT 许可 · 基于 YassineBenZriouil/Splits 与 eduardoworrel/telas · 零网络代码"
+      },
+      "zh-Hant": {
+        title: "Splits — 一台超寬螢幕，分割成多個獨立 macOS 螢幕",
+        readme: "https://github.com/thr1345833940-bot/Splits/blob/main/docs/README.zh-Hant.md",
+        heroTitle: "一台顯示器，多個獨立螢幕。",
+        heroSubtitle: "只需一條視訊線，即可將外接超寬螢幕分割成 2 至 4 個真正獨立的 macOS 螢幕：各自擁有選單列、全螢幕空間、自訂分割線、橫跨／個別桌布與高更新率。",
+        ctaGithub: "前往 GitHub",
+        ctaDocs: "閱讀繁體中文說明",
+        secFeaturesLabel: "核心亮點",
+        secFeaturesTitle: "為日常超寬螢幕工作流打造",
+        f1Title: "真正的 2–4 個獨立螢幕",
+        f1Body: "每個區域都是系統認可的獨立虛擬顯示器，擁有專屬選單列、全螢幕空間與 Mission Control，支援左右並排或上下堆疊。",
+        f2Title: "預覽草稿 → 確認套用",
+        f2Body: "拖曳分割線與調整版面、更新率、分割線或桌布時不會立即反覆重排，點按「確認套用」後一次生效。",
+        f3Title: "自訂分割線樣式",
+        f3Body: "於接縫繪製 1–12 px 銳利分割線，可調 5%–100% 不透明度與淺／深色調；免重排即時生效且不遮擋游標。",
+        f4Title: "橫跨與個別桌布",
+        f4Body: "可將單張桌布依目前比例無縫裁切橫跨所有分割螢幕，或為每個螢幕個別指定桌布，並自動本機快取。",
+        f5Title: "無阻塞並發架構",
+        f5Body: "獨立高優先權游標路由執行緒、背景輔助使用佇列、單槽最新影格合併，隨時按 ⌃⌥⌘J 立即取消並合併。",
+        f6Title: "高更新率與 OLED 友善",
+        f6Body: "支援原生高更新率（AW3423DWF 實測 165 Hz）與 120 / 100 / 60 / 30 Hz 檔位，並可自訂斷線寬限時間因應 OLED 像素更新。",
+        secInstallLabel: "快速開始",
+        secInstallTitle: "一分鐘從原始碼建置安裝",
+        installIntro: "需 macOS 14+ 與 Xcode。首次啟動請授予「輔助使用」與「螢幕錄製與系統音訊錄製」權限並重新開啟 Splits。",
+        secHowLabel: "運作原理",
+        secHowTitle: "Splits 如何運作",
+        h1Title: "建立虛擬顯示器",
+        h1Body: "透過 CGVirtualDisplay 建立符合各區域尺寸與更新率的獨立虛擬顯示器。",
+        h2Title: "即時 ScreenCaptureKit",
+        h2Body: "將各虛擬螢幕畫面即時顯示於實體顯示器對應區域的無邊框視窗，並疊加分割線。",
+        h3Title: "獨立執行緒游標路由",
+        h3Body: "專屬 CGEvent Tap 執行緒在區域內維持原生速度，跨邊界時平滑切換至對應虛擬螢幕。",
+        h4Title: "保留版面的視窗搬移",
+        h4Body: "透過背景輔助使用佇列搬移視窗，保留全螢幕 App 狀態並提供當機復原機制。",
+        footerCredits: "MIT 授權 · 基於 YassineBenZriouil/Splits 與 eduardoworrel/telas · 零網路程式碼"
+      },
+      ja: {
+        title: "Splits — 1 台のモニターを、複数の独立した macOS 画面に",
+        readme: "https://github.com/thr1345833940-bot/Splits/blob/main/docs/README.ja.md",
+        heroTitle: "1 台のモニターを、複数の画面に。",
+        heroSubtitle: "ケーブル 1 本でウルトラワイドモニターを 2〜4 枚の独立した macOS 画面へ分割。各画面にメニューバーとフルスクリーン空間を備え、分割ライン・壁紙・高リフレッシュレートに対応します。",
+        ctaGithub: "GitHub で見る",
+        ctaDocs: "日本語ドキュメント",
+        secFeaturesLabel: "主な特徴",
+        secFeaturesTitle: "ウルトラワイド作業を快適に",
+        f1Title: "独立した 2〜4 画面",
+        f1Body: "各エリアは本物の仮想ディスプレイとして動作し、独自のメニューバー・フルスクリーン空間・Mission Control を持ちます。",
+        f2Title: "プレビュー後に一括適用",
+        f2Body: "境界線のドラッグや分割数・画質・分割ライン・壁紙を調整しても即座に再分割せず、「適用」ボタンで一度に反映します。",
+        f3Title: "カスタマイズ可能な分割ライン",
+        f3Body: "境目に 1〜12 px のラインを表示。不透明度（5%〜100%）とライト／ダークを即時反映でき、カーソルを邪魔しません。",
+        f4Title: "連結スパン＆個別壁紙",
+        f4Body: "1 枚の画像を分割比率に合わせて継ぎ目なく配置することも、画面ごとに異なる壁紙を設定することもできます。",
+        f5Title: "止まらない並行設計",
+        f5Body: "専用ポインタスレッド、バックグラウンド Accessibility キュー、最新フレーム統合、⌃⌥⌘J での即時キャンセルに対応。",
+        f6Title: "高リフレッシュレート & OLED 対応",
+        f6Body: "モニター標準（AW3423DWF で 165 Hz 検証済み）に加え 120 / 100 / 60 / 30 Hz を選択可能。切断猶予時間も設定できます。",
+        secInstallLabel: "クイックスタート",
+        secInstallTitle: "1 分でソースからビルド",
+        installIntro: "macOS 14 以降と Xcode が必要です。初回起動時に「アクセシビリティ」と「画面収録」を許可して再起動してください。",
+        secHowLabel: "仕組み",
+        secHowTitle: "Splits の動作メカニズム",
+        h1Title: "仮想ディスプレイ生成",
+        h1Body: "CGVirtualDisplay API により、指定したサイズとリフレッシュレートの仮想ディスプレイを作成します。",
+        h2Title: "ScreenCaptureKit 配信",
+        h2Body: "各仮想ディスプレイを物理モニターの対応領域を覆う枠なしウィンドウへリアルタイム描画します。",
+        h3Title: "専用スレッドのポインタ制御",
+        h3Body: "専用 CGEvent タップスレッドにより、画面内はネイティブ速度のまま境界越えをシームレスに転送します。",
+        h4Title: "配置を保つウィンドウ移動",
+        h4Body: "バックグラウンドでウィンドウ位置やフルスクリーン状態を復元し、クラッシュ時の自動復旧も行います。",
+        footerCredits: "MIT ライセンス · YassineBenZriouil/Splits & eduardoworrel/telas ベース · ネットワーク通信なし"
+      },
+      pt: {
+        title: "Splits — Um monitor, várias telas independentes no macOS",
+        readme: "https://github.com/thr1345833940-bot/Splits/blob/main/docs/README.pt.md",
+        heroTitle: "Um monitor, várias telas.",
+        heroSubtitle: "Divida um monitor ultrawide em 2 a 4 telas independentes no macOS com um único cabo—com barra de menus própria, tela cheia, linha divisória, papéis de parede e altas taxas de atualização.",
+        ctaGithub: "Ver no GitHub",
+        ctaDocs: "Ler documentação",
+        secFeaturesLabel: "Destaques",
+        secFeaturesTitle: "Feito para uso diário em ultrawide",
+        f1Title: "Telas reais, de 2 a 4 partes",
+        f1Body: "Cada parte é um monitor virtual real com barra de menus, espaço de tela cheia e Mission Control independentes.",
+        f2Title: "Prévia e Aplicar",
+        f2Body: "Arraste divisores e ajuste layout, qualidade, linha divisória ou papel de parede sem redividir a cada clique; tudo vale ao clicar em Aplicar.",
+        f3Title: "Linha divisória personalizável",
+        f3Body: "Desenhe linhas nítidas de 1–12 px com opacidade (5%–100%) e cor clara ou escura. Atualiza na hora sem redividir e fica abaixo do cursor.",
+        f4Title: "Papel de parede estendido ou individual",
+        f4Body: "Estenda uma imagem ultrawide perfeitamente entre todas as partes ou defina uma imagem diferente para cada tela com cache local.",
+        f5Title: "Arquitetura sem travamentos",
+        f5Body: "Thread dedicada para roteamento do cursor, fila de Acessibilidade em segundo plano, coalescência de quadros e cancelamento imediato com ⌃⌥⌘J.",
+        f6Title: "Alta taxa e pronto para OLED",
+        f6Body: "Suporta taxas nativas altas (testado em 165 Hz no AW3423DWF), opções de 120 / 100 / 60 / 30 Hz e tolerância de desconexão configurável.",
+        secInstallLabel: "Início rápido",
+        secInstallTitle: "Compile a partir do código em um minuto",
+        installIntro: "Requer macOS 14+ e Xcode. Conceda Acessibilidade e Gravação de Tela na primeira execução e reabra o Splits.",
+        secHowLabel: "Arquitetura",
+        secHowTitle: "Como o Splits funciona",
+        h1Title: "Monitores virtuais",
+        h1Body: "Cria monitores virtuais independentes via CGVirtualDisplay no tamanho e na taxa de cada parte.",
+        h2Title: "ScreenCaptureKit ao vivo",
+        h2Body: "Transmite cada tela virtual para uma janela sem bordas sobre a região correspondente do monitor físico.",
+        h3Title: "Roteamento dedicado do cursor",
+        h3Body: "Uma thread própria de CGEvent tap mantém velocidade nativa dentro de cada parte e alterna suavemente nas bordas.",
+        h4Title: "Janelas preservadas",
+        h4Body: "Acessibilidade move janelas mantendo posições, apps em tela cheia e recuperação após falhas.",
+        footerCredits: "Licença MIT · Baseado em YassineBenZriouil/Splits e eduardoworrel/telas · Sem código de rede"
+      }
+    };
+
+    function resolveLang(raw) {
+      if (!raw) return null;
+      const lower = raw.toLowerCase();
+      if (lower === "zh-hant" || lower.startsWith("zh-tw") || lower.startsWith("zh-hk") || lower.startsWith("zh-mo")) return "zh-Hant";
+      if (lower.startsWith("zh")) return "zh-Hans";
+      if (lower.startsWith("ja")) return "ja";
+      if (lower.startsWith("pt")) return "pt";
+      if (lower.startsWith("en")) return "en";
+      return null;
+    }
+
+    function detectInitialLang() {
+      const params = new URLSearchParams(window.location.search);
+      const fromQuery = resolveLang(params.get("lang"));
+      if (fromQuery) return fromQuery;
+      try {
+        const saved = resolveLang(localStorage.getItem("splits-site-lang"));
+        if (saved) return saved;
+      } catch (_) {}
+      for (const candidate of (navigator.languages || [navigator.language])) {
+        const matched = resolveLang(candidate);
+        if (matched) return matched;
+      }
+      return "en";
+    }
+
+    function applyLang(lang, persist) {
+      const pack = COPY[lang] || COPY.en;
+      document.documentElement.lang = lang;
+      document.title = pack.title;
+      document.getElementById("readme-link").href = pack.readme;
+      document.querySelectorAll("[data-i18n]").forEach((el) => {
+        const key = el.getAttribute("data-i18n");
+        if (pack[key]) el.textContent = pack[key];
+      });
+      document.querySelectorAll(".lang-btn").forEach((btn) => {
+        btn.setAttribute("aria-pressed", btn.dataset.lang === lang ? "true" : "false");
+      });
+      if (persist) {
+        try { localStorage.setItem("splits-site-lang", lang); } catch (_) {}
+      }
+    }
+
+    document.querySelectorAll(".lang-btn").forEach((btn) => {
+      btn.addEventListener("click", () => applyLang(btn.dataset.lang, true));
+    });
+
+    applyLang(detectInitialLang(), false);
+  </script>
+</body>
+</html>

@@ -33,8 +33,13 @@ enum SettingsWindow {
             window = w
         }
         NSApp.activate(ignoringOtherApps: true)
+        window?.title = Voice.settingsTitle
         window?.makeKeyAndOrderFront(nil)
         if pane == .log { SplitsLog.markSeen() }
+    }
+
+    static func updateTitle() {
+        window?.title = Voice.settingsTitle
     }
 
     static let identifier = LogPane.windowID

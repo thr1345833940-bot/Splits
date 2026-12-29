@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// What the settings window needs from the engine. `Splitter` conforms (SettingsWindow.swift);
 /// a mock conforms in offscreen renders, so the views never touch real displays there.
@@ -11,11 +12,14 @@ protocol SplitsBackend: ObservableObject {
     var status: String { get }
     var autoSplit: Bool { get set }
     var openAtLogin: Bool { get }
+    var reconnectGrace: TimeInterval { get set }
+    var appLanguage: AppLanguage { get set }
     var layoutVersion: Int { get }
     func layout(for key: String) -> MonitorLayout
     func setLayout(_ layout: MonitorLayout, for key: String)
     func isSelected(key: String) -> Bool
     func setSelected(key: String, _ on: Bool)
+    func applyConfiguration(layout: MonitorLayout, selected: Bool, for key: String)
     func setOpenAtLogin(_ on: Bool)
     func toggle()
     func identify()
@@ -54,6 +58,7 @@ struct SettingsRoot<B: SplitsBackend>: View {
     var logStore: LogStore = .shared
 
     var body: some View {
+        let _ = backend.appLanguage   // refreshes all copy immediately when language changes
         let c = YBZPalette.of(scheme)
         HStack(spacing: 0) {
             Sidebar(pane: $pane)
@@ -220,16 +225,43 @@ private struct MonitorDetail<B: SplitsBackend>: View {
     @ObservedObject var backend: B
     let display: ExternalDisplay
     @Environment(\.ybz) private var c
-    /// Layout being dragged: the preview follows it live; it is saved when the drag ends.
-    @State private var draft: MonitorLayout?
+    /// Pending edits for this monitor. Nothing is saved or re-split until the user clicks Apply.
+    @State private var draftLayout: MonitorLayout?
+    @State private var draftSelected: Bool?
 
-    private var saved: MonitorLayout {
+    private var savedLayout: MonitorLayout {
         _ = backend.layoutVersion
-        return backend.layout(for: display.key)
+        return backend.layout(for: display.key).normalized(on: display.size)
     }
-    private var shown: MonitorLayout { draft ?? saved.normalized(on: display.size) }
+    private var savedSelected: Bool { backend.isSelected(key: display.key) }
+    private var shown: MonitorLayout { (draftLayout ?? savedLayout).normalized(on: display.size) }
+    private var shownSelected: Bool { draftSelected ?? savedSelected }
 
-    private func save(_ l: MonitorLayout) { backend.setLayout(l, for: display.key) }
+    private var hasChanges: Bool {
+        let layoutDirty = draftLayout.map { $0.normalized(on: display.size) != savedLayout } ?? false
+        let selectionDirty = draftSelected.map { $0 != savedSelected } ?? false
+        return layoutDirty || selectionDirty
+    }
+
+    private func editLayout(_ update: (inout MonitorLayout) -> Void) {
+        var next = shown
+        update(&next)
+        let normalized = next.normalized(on: display.size)
+        draftLayout = normalized == savedLayout ? nil : normalized
+    }
+
+    private func applyChanges() {
+        let nextLayout = shown
+        let nextSelected = shownSelected
+        draftLayout = nil
+        draftSelected = nil
+        backend.applyConfiguration(layout: nextLayout, selected: nextSelected, for: display.key)
+    }
+
+    private func discardChanges() {
+        draftLayout = nil
+        draftSelected = nil
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: YBZSpace.s4) {
@@ -242,20 +274,45 @@ private struct MonitorDetail<B: SplitsBackend>: View {
                             .font(YBZType.caption).monospacedDigit().foregroundStyle(c.textMuted)
                     }
                     Spacer()
-                    YBZBadge(text: display.isSplit ? Voice.splitBadge : Voice.joinedBadge, strong: display.isSplit)
+                    HStack(spacing: YBZSpace.s2) {
+                        if hasChanges {
+                            YBZBadge(text: Voice.pendingBadge, strong: true)
+                        }
+                        YBZBadge(text: display.isSplit ? Voice.splitBadge : Voice.joinedBadge, strong: display.isSplit && !hasChanges)
+                    }
                 }
                 .padding(.bottom, YBZSpace.s5)
 
                 MonitorPreview(size: display.size, layout: shown,
-                               onChange: { draft = $0 },
-                               onCommit: { l in draft = nil; save(l) })
+                               onChange: { draftLayout = $0 },
+                               onCommit: { l in
+                                   let normalized = l.normalized(on: display.size)
+                                   draftLayout = normalized == savedLayout ? nil : normalized
+                               })
                     .frame(height: 300)
                     .frame(maxWidth: .infinity)
 
-                Text(Voice.dragHint)
-                    .font(YBZType.caption).foregroundStyle(c.textMuted)
-                    .frame(maxWidth: .infinity)
-                    .padding(.top, YBZSpace.s3)
+                if hasChanges {
+                    HStack(spacing: YBZSpace.s3) {
+                        Text(Voice.pendingHint)
+                            .font(YBZType.caption)
+                            .foregroundStyle(c.textPrimary)
+                        Spacer()
+                        Button(Voice.discardChanges) { discardChanges() }
+                            .buttonStyle(YBZGhostStyle())
+                            .disabled(backend.busy)
+                        Button(Voice.applyChanges) { applyChanges() }
+                            .buttonStyle(YBZPrimaryStyle())
+                            .disabled(backend.busy)
+                    }
+                    .padding(.top, YBZSpace.s4)
+                } else {
+                    Text(Voice.dragHint)
+                        .font(YBZType.caption)
+                        .foregroundStyle(c.textMuted)
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, YBZSpace.s3)
+                }
             }
 
             // Layout
@@ -265,28 +322,28 @@ private struct MonitorDetail<B: SplitsBackend>: View {
                     YBZSegmented(options: [(MonitorLayout.Direction.auto, Voice.auto),
                                            (.sideBySide, Voice.sideBySide),
                                            (.stacked, Voice.stacked)],
-                                 selection: Binding(get: { saved.direction },
-                                                    set: { var l = saved; l.direction = $0; save(l) }))
+                                 selection: Binding(get: { shown.direction },
+                                                    set: { dir in editLayout { $0.direction = dir } }))
                 }
                 SettingsRow(label: Voice.screens) {
                     YBZSegmented(options: (MonitorLayout.minParts...MonitorLayout.maxParts).map { ($0, "\($0)") },
-                                 selection: Binding(get: { saved.parts },
-                                                    set: { var l = saved; l.sizes = MonitorLayout.equalSizes($0); save(l) }),
+                                 selection: Binding(get: { shown.parts },
+                                                    set: { n in editLayout { $0.sizes = MonitorLayout.equalSizes(n) } }),
                                  minWidth: 44)
                 }
                 SettingsRow(label: Voice.sizes,
-                            help: sizesText(saved)) {
+                            help: sizesText(shown)) {
                     Button(Voice.resetToEqual) {
-                        var l = saved; l.sizes = MonitorLayout.equalSizes(l.parts); save(l)
+                        editLayout { $0.sizes = MonitorLayout.equalSizes($0.parts) }
                     }
                     .buttonStyle(YBZGhostStyle())
-                    .disabled(isEqual(saved))
+                    .disabled(isEqual(shown))
                 }
                 SettingsRow(label: Voice.splitAutomatically,
                             help: Voice.autoSplitHelp,
                             last: true) {
-                    YBZOnOff(isOn: Binding(get: { backend.isSelected(key: display.key) },
-                                           set: { backend.setSelected(key: display.key, $0) }))
+                    YBZOnOff(isOn: Binding(get: { shownSelected },
+                                           set: { val in draftSelected = (val == savedSelected) ? nil : val }))
                 }
             }
 
@@ -295,29 +352,127 @@ private struct MonitorDetail<B: SplitsBackend>: View {
                 CardTitle(Voice.quality).padding(.bottom, YBZSpace.s1)
                 SettingsRow(label: Voice.sharpText,
                             help: Voice.sharpTextHelp) {
-                    YBZOnOff(isOn: Binding(get: { saved.hiDPI }, set: { var l = saved; l.hiDPI = $0; save(l) }))
+                    YBZOnOff(isOn: Binding(get: { shown.hiDPI },
+                                           set: { val in editLayout { $0.hiDPI = val } }))
                 }
                 SettingsRow(label: Voice.refreshRate, last: true) {
                     YBZSegmented(options: refreshOptions,
-                                 selection: Binding(get: { saved.refreshRate.map { Int($0.rounded()) } ?? 0 },
-                                                    set: { var l = saved; l.refreshRate = $0 == 0 ? nil : Double($0); save(l) }))
+                                 selection: Binding(get: { shown.refreshRate.map { Int($0.rounded()) } ?? 0 },
+                                                    set: { hz in editLayout { $0.refreshRate = hz == 0 ? nil : Double(hz) } }),
+                                 minWidth: 52)
+                }
+            }
+
+            // Divider line
+            YBZCard(padding: YBZSpace.s5) {
+                CardTitle(Voice.dividerCardTitle).padding(.bottom, YBZSpace.s1)
+                SettingsRow(label: Voice.showDivider,
+                            help: Voice.showDividerHelp,
+                            last: !shown.divider.enabled) {
+                    YBZOnOff(isOn: Binding(get: { shown.divider.enabled },
+                                           set: { on in editLayout { $0.divider.enabled = on } }))
+                }
+                if shown.divider.enabled {
+                    SettingsRow(label: Voice.dividerWidth) {
+                        YBZSlider(value: Binding(get: { shown.divider.width },
+                                                 set: { w in editLayout { $0.divider.width = w } }),
+                                  range: DividerConfig.minWidth...DividerConfig.maxWidth,
+                                  step: 1,
+                                  readout: "\(Int(shown.divider.width.rounded())) px")
+                    }
+                    SettingsRow(label: Voice.dividerOpacity) {
+                        YBZSlider(value: Binding(get: { shown.divider.opacity },
+                                                 set: { o in editLayout { $0.divider.opacity = o } }),
+                                  range: DividerConfig.minOpacity...DividerConfig.maxOpacity,
+                                  step: 0.05,
+                                  readout: "\(Int((shown.divider.opacity * 100).rounded()))%")
+                    }
+                    SettingsRow(label: Voice.dividerTone, last: true) {
+                        YBZSegmented(options: [(true, Voice.dividerLight), (false, Voice.dividerDark)],
+                                     selection: Binding(get: { shown.divider.light },
+                                                        set: { light in editLayout { $0.divider.light = light } }))
+                    }
+                }
+            }
+
+            // Wallpaper
+            YBZCard(padding: YBZSpace.s5) {
+                CardTitle(Voice.wallpaper).padding(.bottom, YBZSpace.s1)
+                SettingsRow(label: Voice.wallpaperMode,
+                            help: Voice.wallpaperModeHelp,
+                            last: shown.wallpaper.mode == .system) {
+                    YBZSegmented(options: [(WallpaperConfig.Mode.system, Voice.wallpaperSystem),
+                                           (.span, Voice.wallpaperSpan),
+                                           (.individual, Voice.wallpaperIndividual)],
+                                 selection: Binding(get: { shown.wallpaper.mode },
+                                                    set: { mode in editLayout { $0.wallpaper.mode = mode } }),
+                                 minWidth: 64)
+                }
+                if shown.wallpaper.mode == .span {
+                    SettingsRow(label: Voice.wallpaperImage, last: true) {
+                        WallpaperPickerControl(
+                            path: shown.wallpaper.spanPath,
+                            onPick: { path in editLayout { $0.wallpaper.spanPath = path } },
+                            onClear: { editLayout { $0.wallpaper.spanPath = nil } }
+                        )
+                    }
+                } else if shown.wallpaper.mode == .individual {
+                    ForEach(0..<shown.parts, id: \.self) { index in
+                        SettingsRow(label: Voice.wallpaperPart(index + 1), last: index == shown.parts - 1) {
+                            WallpaperPickerControl(
+                                path: shown.wallpaper.path(forPart: index),
+                                onPick: { path in
+                                    editLayout { layout in
+                                        var paths = layout.wallpaper.normalized(parts: layout.parts).partPaths
+                                        paths[index] = path
+                                        layout.wallpaper.partPaths = paths
+                                    }
+                                },
+                                onClear: {
+                                    editLayout { layout in
+                                        var paths = layout.wallpaper.normalized(parts: layout.parts).partPaths
+                                        paths[index] = nil
+                                        layout.wallpaper.partPaths = paths
+                                    }
+                                }
+                            )
+                        }
+                    }
                 }
             }
 
             // Actions
             HStack(spacing: YBZSpace.s3) {
-                Button(backend.active ? Voice.join : Voice.splitNow) { backend.toggle() }
-                    .buttonStyle(YBZPrimaryStyle())
-                    .disabled(backend.busy || (!backend.active && !backend.externals.contains { backend.isSelected(key: $0.key) }))
+                if hasChanges {
+                    Button(Voice.applyChanges) { applyChanges() }
+                        .buttonStyle(YBZPrimaryStyle())
+                        .disabled(backend.busy)
+                    Button(Voice.discardChanges) { discardChanges() }
+                        .buttonStyle(YBZGhostStyle())
+                        .disabled(backend.busy)
+                    Button(backend.active ? Voice.join : Voice.splitNow) {
+                        if !backend.active { applyChanges() }
+                        backend.toggle()
+                    }
+                    .buttonStyle(YBZGhostStyle())
+                    .disabled(backend.busy || (!backend.active && !shownSelected && !backend.externals.contains { $0.key != display.key && backend.isSelected(key: $0.key) }))
+                } else {
+                    Button(backend.active ? Voice.join : Voice.splitNow) { backend.toggle() }
+                        .buttonStyle(YBZPrimaryStyle())
+                        .disabled(backend.busy || (!backend.active && !backend.externals.contains { backend.isSelected(key: $0.key) }))
+                }
                 Button(Voice.identify) { backend.identify() }
                     .buttonStyle(YBZGhostStyle())
                     .disabled(!backend.active || backend.busy)
-                Text(backend.status).font(YBZType.caption).monospacedDigit().foregroundStyle(c.textMuted)
-                    .padding(.leading, YBZSpace.s1)
+                if !hasChanges {
+                    Text(backend.status)
+                        .font(YBZType.caption).monospacedDigit().foregroundStyle(c.textMuted)
+                        .padding(.leading, YBZSpace.s1)
+                }
                 Spacer()
             }
             .padding(.top, YBZSpace.s2)
-            if !backend.active && !backend.externals.contains(where: { backend.isSelected(key: $0.key) }) {
+            if !backend.active && !shownSelected && !backend.externals.contains(where: { $0.key != display.key && backend.isSelected(key: $0.key) }) {
                 Text(Voice.nothingSelected)
                     .font(YBZType.caption).foregroundStyle(c.textMuted)
             }
@@ -328,7 +483,7 @@ private struct MonitorDetail<B: SplitsBackend>: View {
     private var refreshOptions: [(value: Int, label: String)] {
         let native = Int(display.refreshRate.rounded())
         var o: [(Int, String)] = [(0, Voice.monitorRate(native))]
-        for hz in [60, 30] where hz < native { o.append((hz, "\(hz) Hz")) }
+        for hz in [120, 100, 60, 30] where hz < native { o.append((hz, "\(hz) Hz")) }
         return o
     }
 
@@ -374,7 +529,7 @@ struct MonitorPreview: View {
                 }
                 // Dividers
                 ForEach(1..<layout.parts, id: \.self) { i in
-                    Divider(side: side, at: edges[i], fit: fit) { pos, ended in
+                    Divider(side: side, at: edges[i], fit: fit, style: layout.divider) { pos, ended in
                         let l = moved(divider: i, to: pos)
                         ended ? onCommit(l) : onChange(l)
                     }
@@ -422,6 +577,7 @@ struct MonitorPreview: View {
         let side: Bool
         let at: CGFloat
         let fit: CGSize
+        let style: DividerConfig
         let moved: (CGFloat, Bool) -> Void
         @State private var hover = false
         @State private var dragging = false
@@ -430,16 +586,21 @@ struct MonitorPreview: View {
             let lit = hover || dragging
             ZStack {
                 Rectangle().fill(Color.clear)   // wide hit area
+                if style.enabled {
+                    let previewW = max(1, min(CGFloat(style.width), 12))
+                    Rectangle()
+                        .fill((style.light ? Color.white : Color.black).opacity(style.opacity))
+                        .frame(width: side ? previewW : max(fit.width - 2, 0),
+                               height: side ? max(fit.height - 2, 0) : previewW)
+                }
                 Capsule().fill(lit ? c.textPrimary : c.textMuted)
                     .frame(width: side ? 4 : 28, height: side ? 28 : 4)
             }
             .frame(width: side ? 16 : fit.width, height: side ? fit.height : 16)
             .contentShape(Rectangle())
             .position(x: side ? at * fit.width : fit.width / 2, y: side ? fit.height / 2 : at * fit.height)
-            .onHover { h in
-                hover = h
-                if h { (side ? NSCursor.resizeLeftRight : NSCursor.resizeUpDown).push() } else { NSCursor.pop() }
-            }
+            .onHover { h in hover = h }
+            .hoverCursor(side ? .resizeLeftRight : .resizeUpDown)
             .gesture(DragGesture(minimumDistance: 1, coordinateSpace: .named("preview"))
                 .onChanged { v in
                     dragging = true
@@ -450,6 +611,80 @@ struct MonitorPreview: View {
                     moved(side ? v.location.x / fit.width : v.location.y / fit.height, true)
                 })
             .accessibilityLabel(Voice.divider)
+        }
+    }
+}
+
+/// Thumbnail + filename + Choose/Clear controls for picking a wallpaper image.
+private struct WallpaperPickerControl: View {
+    @Environment(\.ybz) private var c
+    let path: String?
+    let onPick: (String) -> Void
+    let onClear: () -> Void
+    @State private var thumbnail: NSImage?
+
+    private var fileName: String {
+        guard let path, !path.isEmpty else { return Voice.noImageSelected }
+        return WallpaperManager.displayName(for: path)
+    }
+
+    var body: some View {
+        HStack(spacing: YBZSpace.s2) {
+            Group {
+                if let thumbnail {
+                    Image(nsImage: thumbnail)
+                        .resizable()
+                        .aspectRatio(contentMode: .fill)
+                } else {
+                    ZStack {
+                        c.surfaceChrome
+                        Image(systemName: "photo")
+                            .font(.system(size: 11))
+                            .foregroundStyle(c.textGhost)
+                    }
+                }
+            }
+            .frame(width: 40, height: 24)
+            .clipShape(RoundedRectangle(cornerRadius: 4))
+            .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(c.borderSubtle, lineWidth: 1))
+
+            Text(fileName)
+                .font(YBZType.caption)
+                .foregroundStyle(path == nil ? c.textGhost : c.textSecondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .frame(maxWidth: 130, alignment: .leading)
+
+            Button(Voice.chooseImage) { pickImage() }
+                .buttonStyle(YBZGhostStyle())
+            if path != nil {
+                Button(Voice.clearImage) { onClear() }
+                    .buttonStyle(YBZGhostStyle())
+            }
+        }
+        .task(id: path) {
+            guard let path, !path.isEmpty else {
+                thumbnail = nil
+                return
+            }
+            let url = URL(fileURLWithPath: path)
+            let cg = await Task.detached(priority: .utility) {
+                WallpaperManager.decodeOrientedImage(at: url).flatMap {
+                    WallpaperManager.renderAspectFill($0, width: 80, height: 48)
+                }
+            }.value
+            thumbnail = cg.map { NSImage(cgImage: $0, size: NSSize(width: 40, height: 24)) }
+        }
+    }
+
+    private func pickImage() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.image]
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        if panel.runModal() == .OK, let url = panel.url {
+            onPick(url.path)
         }
     }
 }
@@ -488,10 +723,32 @@ private struct BehaviourPane<B: SplitsBackend>: View {
                     YBZOnOff(isOn: Binding(get: { backend.autoSplit }, set: { backend.autoSplit = $0 }))
                 }
                 SettingsRow(label: Voice.openAtLogin,
-                            help: Voice.openAtLoginHelp,
-                            last: true) {
+                            help: Voice.openAtLoginHelp) {
                     YBZOnOff(isOn: Binding(get: { backend.openAtLogin }, set: { backend.setOpenAtLogin($0) }))
                 }
+                SettingsRow(label: Voice.reconnectGrace,
+                            help: Voice.reconnectGraceHelp) {
+                    YBZSegmented(options: [(30, Voice.seconds(30)),
+                                           (120, Voice.minutes(2)),
+                                           (300, Voice.minutes(5)),
+                                           (600, Voice.minutes(10))],
+                                 selection: Binding(get: { Int(backend.reconnectGrace.rounded()) },
+                                                    set: { backend.reconnectGrace = TimeInterval($0) }),
+                                 minWidth: 52)
+                }
+                VStack(alignment: .leading, spacing: YBZSpace.s3) {
+                    VStack(alignment: .leading, spacing: YBZSpace.s1) {
+                        MicroLabel(Voice.language)
+                        Text(Voice.languageHelp)
+                            .font(YBZType.caption).foregroundStyle(c.textMuted)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    YBZSegmented(options: AppLanguage.allCases.map { ($0, $0.pickerLabel) },
+                                 selection: Binding(get: { backend.appLanguage },
+                                                    set: { backend.appLanguage = $0 }),
+                                 minWidth: 48)
+                }
+                .padding(.top, YBZSpace.s3)
             }
             if let e = backend.error { YBZErrorNote(text: e) }
             YBZCard(padding: YBZSpace.s5) {
@@ -543,9 +800,40 @@ private struct AboutPane: View {
                     Text(verbatim: "yassine.benzriouil.com").font(YBZType.value).underline().foregroundStyle(c.textPrimary)
                 }
                 .buttonStyle(.plain)
-                .onHover { h in if h { NSCursor.pointingHand.push() } else { NSCursor.pop() } }
+                .hoverCursor(.pointingHand)
             }
         }
+    }
+}
+
+/// Pushes an NSCursor on hover and always balances it on exit or view disappearance.
+private struct HoverCursorModifier: ViewModifier {
+    let cursor: NSCursor
+    @State private var pushed = false
+
+    func body(content: Content) -> some View {
+        content
+            .onHover { hovering in
+                if hovering, !pushed {
+                    cursor.push()
+                    pushed = true
+                } else if !hovering, pushed {
+                    NSCursor.pop()
+                    pushed = false
+                }
+            }
+            .onDisappear {
+                if pushed {
+                    NSCursor.pop()
+                    pushed = false
+                }
+            }
+    }
+}
+
+private extension View {
+    func hoverCursor(_ cursor: NSCursor) -> some View {
+        modifier(HoverCursorModifier(cursor: cursor))
     }
 }
 

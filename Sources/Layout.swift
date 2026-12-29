@@ -1,10 +1,66 @@
 import CoreGraphics
 import Foundation
 
-/// How one monitor is split: direction, the size of each part, and the quality of the virtual screens.
-/// Saved per monitor (by its stable key) in UserDefaults.
-struct MonitorLayout: Codable, Equatable {
-    enum Direction: String, Codable, CaseIterable {
+/// Visual divider line rendered along the seam between split parts.
+struct DividerConfig: Codable, Equatable, Sendable {
+    static let minWidth: Double = 1
+    static let maxWidth: Double = 12
+    static let minOpacity: Double = 0.05
+    static let maxOpacity: Double = 1.0
+
+    var enabled: Bool
+    /// Thickness of the seam in points (1...12).
+    var width: Double
+    /// Opacity of the divider line (0.05...1.0).
+    var opacity: Double
+    /// `true` renders a light (white) divider, `false` renders a dark (black) divider.
+    var light: Bool
+
+    static let `default` = DividerConfig(enabled: false, width: 2, opacity: 0.4, light: true)
+
+    func normalized() -> DividerConfig {
+        let w = width.isFinite ? min(max(width.rounded(), Self.minWidth), Self.maxWidth) : 2
+        let o = opacity.isFinite ? min(max((opacity * 100).rounded() / 100, Self.minOpacity), Self.maxOpacity) : 0.4
+        return DividerConfig(enabled: enabled, width: w, opacity: o, light: light)
+    }
+}
+
+/// Wallpaper behaviour across the virtual displays of one split monitor.
+struct WallpaperConfig: Codable, Equatable, Sendable {
+    enum Mode: String, Codable, CaseIterable, Sendable {
+        /// Do not modify macOS wallpapers.
+        case system
+        /// Crop one image seamlessly across all parts of this monitor.
+        case span
+        /// Assign a separate wallpaper image to each part.
+        case individual
+    }
+
+    var mode: Mode
+    /// Source image path used when `mode == .span`.
+    var spanPath: String?
+    /// Per-part image paths used when `mode == .individual` (indexed 0..<parts).
+    var partPaths: [String?]
+
+    static let `default` = WallpaperConfig(mode: .system, spanPath: nil, partPaths: [])
+
+    func normalized(parts: Int) -> WallpaperConfig {
+        let cleanSpan = spanPath.flatMap { $0.isEmpty ? nil : $0 }
+        var list = partPaths.prefix(parts).map { $0.flatMap { $0.isEmpty ? nil : $0 } }
+        while list.count < parts { list.append(nil) }
+        return WallpaperConfig(mode: mode, spanPath: cleanSpan, partPaths: list)
+    }
+
+    func path(forPart index: Int) -> String? {
+        guard partPaths.indices.contains(index) else { return nil }
+        return partPaths[index]
+    }
+}
+
+/// How one monitor is split: direction, the size of each part, the quality of the virtual screens,
+/// plus optional divider styling and wallpaper rules. Saved per monitor (by its stable key).
+struct MonitorLayout: Codable, Equatable, Sendable {
+    enum Direction: String, Codable, CaseIterable, Sendable {
         /// Landscape monitors side by side, portrait monitors stacked.
         case auto
         /// Parts left to right.
@@ -40,8 +96,36 @@ struct MonitorLayout: Codable, Equatable {
     var hiDPI: Bool
     /// Refresh rate of the virtual screens; nil matches the monitor (60 Hz if macOS refuses it).
     var refreshRate: Double?
+    /// Visual divider rendered along seams between parts.
+    var divider: DividerConfig
+    /// Wallpaper configuration for this monitor's split parts.
+    var wallpaper: WallpaperConfig
 
     var parts: Int { sizes.count }
+
+    init(direction: Direction, sizes: [Double], hiDPI: Bool, refreshRate: Double?,
+         divider: DividerConfig = .default, wallpaper: WallpaperConfig = .default) {
+        self.direction = direction
+        self.sizes = sizes
+        self.hiDPI = hiDPI
+        self.refreshRate = refreshRate
+        self.divider = divider
+        self.wallpaper = wallpaper
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case direction, sizes, hiDPI, refreshRate, divider, wallpaper
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        direction = try c.decode(Direction.self, forKey: .direction)
+        sizes = try c.decode([Double].self, forKey: .sizes)
+        hiDPI = try c.decode(Bool.self, forKey: .hiDPI)
+        refreshRate = try c.decodeIfPresent(Double.self, forKey: .refreshRate)
+        divider = try c.decodeIfPresent(DividerConfig.self, forKey: .divider) ?? .default
+        wallpaper = try c.decodeIfPresent(WallpaperConfig.self, forKey: .wallpaper) ?? .default
+    }
 
     static func `default`(for size: CGSize) -> MonitorLayout {
         MonitorLayout(direction: .auto, sizes: [0.5, 0.5], hiDPI: false, refreshRate: nil)
@@ -60,6 +144,15 @@ struct MonitorLayout: Codable, Equatable {
         case .sideBySide: return true
         case .stacked: return false
         }
+    }
+
+    /// True when changing from `other` to `self` requires tearing down and recreating the virtual
+    /// displays (geometry, HiDPI or refresh rate changed). Divider and wallpaper changes apply live.
+    func requiresResplit(comparedTo other: MonitorLayout) -> Bool {
+        direction != other.direction
+            || sizes != other.sizes
+            || hiDPI != other.hiDPI
+            || refreshRate != other.refreshRate
     }
 
     /// Valid copy: 2...4 parts, each at least `minFraction`, summing to 1. Refresh rate positive or nil.
@@ -93,6 +186,8 @@ struct MonitorLayout: Codable, Equatable {
         var copy = self
         copy.sizes = s
         if let r = refreshRate, !(r.isFinite && r > 0) { copy.refreshRate = nil }
+        copy.divider = divider.normalized()
+        copy.wallpaper = wallpaper.normalized(parts: s.count)
         return copy
     }
 
